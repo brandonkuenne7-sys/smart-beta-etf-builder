@@ -1,6 +1,6 @@
 # =============================================================================
 # SMART BETA ETF BUILDER
-# Designing, Backtesting, and Reporting on an Institutional-Grade Factor ETF
+# Designing, Backtesting, and Reporting on a Factor ETF
 #
 # Structured as Google Colab cells. Each "# %% CELL N" marker below is meant
 # to be pasted into its own Colab cell (Colab recognizes the "# %%" syntax as
@@ -1022,6 +1022,7 @@ class PerformanceAnalytics:
             "Sharpe": sharpe,
             "Sortino": sortino,
             "Max Drawdown": max_dd,
+            "Drop From Peak": drawdown.iloc[-1],
             "Calmar": calmar,
         }
 
@@ -1282,7 +1283,51 @@ class FamaFrenchAnalytics:
         return pd.DataFrame(rows).set_index("Strategy")
 
 
-def generate_investment_memo(report_df: pd.DataFrame) -> str:
+BENCHMARK_ROW = "SPY (Benchmark)"
+SIGNIFICANCE_T = 2.0   # |t| at or above this is called statistically significant
+
+
+def significant_alphas(ff_df: Optional[pd.DataFrame]) -> Optional[list]:
+    """Strategies with a significantly POSITIVE alpha; None if alpha wasn't measured."""
+    if ff_df is None or ff_df.empty or "Alpha t-stat" not in ff_df:
+        return None
+    return list(ff_df.index[ff_df["Alpha t-stat"] >= SIGNIFICANCE_T])
+
+
+def build_takeaway(report_df: pd.DataFrame, ff_df: Optional[pd.DataFrame], start_date: str) -> str:
+    """One plain sentence with the main finding, written from the numbers.
+    Both tables are indexed by strategy name; report_df also has the SPY row."""
+    spy = report_df.loc[BENCHMARK_ROW, "CAGR"]
+    strategies = report_df.drop(index=BENCHMARK_ROW)
+    best = strategies["CAGR"].idxmax()
+    cagr, worst, now = strategies.loc[best, ["CAGR", "Max Drawdown", "Drop From Peak"]]
+    year = start_date[:4]
+
+    if cagr > spy:
+        text = f"{best} returned the most since {year} ({cagr:.1%} a year vs. {spy:.1%} for SPY)"
+        joiner = "but"
+    else:
+        text = (f"No strategy beat SPY since {year}: the closest, {best}, returned {cagr:.1%} a year "
+                f"vs. {spy:.1%}")
+        joiner = "and"
+    if now <= -0.10:
+        text += f", {joiner} it is now {-now:.0%} below its peak"
+    else:
+        text += f", {joiner} it fell as much as {-worst:.0%} along the way"
+
+    winners = significant_alphas(ff_df)
+    n = len(strategies)
+    if winners is None:
+        text += "; whether any strategy has a real edge was not tested in this snapshot."
+    elif not winners:
+        text += f", and none of the {n} strategies shows an edge that can be told apart from luck."
+    else:
+        text += (f", and only {len(winners)} of {n} strategies ({', '.join(winners)}) "
+                 f"{'shows' if len(winners) == 1 else 'show'} a statistically significant edge.")
+    return text
+
+
+def generate_investment_memo(report_df: pd.DataFrame, ff_df: Optional[pd.DataFrame] = None) -> str:
     best_sharpe = report_df["Sharpe"].idxmax()
     best_row = report_df.loc[best_sharpe]
 
@@ -1313,6 +1358,9 @@ def generate_investment_memo(report_df: pd.DataFrame) -> str:
             "  which introduces look-ahead bias versus a production-grade backtest.")
         fundamentals_next = "- Point-in-time fundamentals (FMP / SEC EDGAR) to remove look-ahead bias."
 
+    import textwrap
+    takeaway = textwrap.fill(build_takeaway(report_df, ff_df, CFG.start_date), 88)
+
     memo = f"""
 INVESTMENT MEMO — SMART BETA ETF RESEARCH SUMMARY
 ==================================================
@@ -1326,9 +1374,11 @@ portfolio, benchmarked against SPY over {CFG.start_date} to {CFG.end_date}.
 
 Headline Result
 ---------------
-The best risk-adjusted performer by Sharpe ratio was "{best_sharpe}"
-(Sharpe: {best_row['Sharpe']:.2f}, CAGR: {best_row['CAGR']:.2%},
-Max Drawdown: {best_row['Max Drawdown']:.2%}).
+{takeaway}
+
+The highest Sharpe ratio belongs to {best_sharpe} ({best_row['Sharpe']:.2f}): {best_row['CAGR']:.1%} a year, with a
+worst drop of {best_row['Max Drawdown']:.1%} and a current drop from peak of {best_row['Drop From Peak']:.1%}.
+With seven strategies tested, the best one is partly the luckiest one.
 
 Risks & Limitations
 --------------------
@@ -1485,6 +1535,7 @@ out at the last price. The money then sits in cash until the next month-end.
   better. The T-bill rate changes month by month, as it did in reality.
 - **Sortino Ratio** — like Sharpe, but risk only counts days that fell short of the T-bill rate.
 - **Max Drawdown** — the worst peak-to-trough loss the portfolio experienced.
+- **Drop From Peak** — how far below its highest value the portfolio is right now.
 - **Calmar Ratio** — annual return divided by the worst drawdown; a "return per unit of pain"
   measure.
 - **Information Ratio** — how consistently a strategy beat SPY, adjusted for how much it
@@ -1535,7 +1586,7 @@ def main():
 
     report_df = pd.DataFrame(report_rows).set_index("Strategy")
     report_df = report_df[["CAGR", "Ann. Volatility", "Sharpe", "Sortino",
-                            "Max Drawdown", "Calmar", "Information Ratio", "Avg Turnover"]]
+                            "Max Drawdown", "Drop From Peak", "Calmar", "Information Ratio", "Avg Turnover"]]
 
     print("\n===== RISK / PERFORMANCE DASHBOARD =====\n")
     print(report_df.round(4))
@@ -1633,7 +1684,7 @@ def main():
 
     # %% CELL 16 — Investment Memo (Auto-Populated Template)
     # -----------------------------------------------------------------------------
-    memo_text = generate_investment_memo(report_df)
+    memo_text = generate_investment_memo(report_df, ff_df)
     print(memo_text)
 
     with open("/tmp/investment_memo.txt", "w") as f:

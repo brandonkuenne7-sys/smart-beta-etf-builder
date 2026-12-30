@@ -130,13 +130,39 @@ html, body {
   margin-bottom: 20px;
 }
 
+/* ---------- Main takeaway ---------- */
+.takeaway {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--accent-dark);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+  padding: 18px 22px;
+  margin-bottom: 14px;
+}
+.takeaway-text {
+  font-size: 18px; font-weight: 600; line-height: 1.5; letter-spacing: -0.01em;
+  color: var(--text-primary); margin: 6px 0 0 0; max-width: 980px;
+}
+.synthetic-banner {
+  background: #7A1F1F; color: #fff; font-weight: 700; font-size: 13.5px; text-align: center;
+  border-radius: var(--radius-sm); padding: 10px 14px; margin-bottom: 18px;
+}
+
 /* ---------- KPI row ---------- */
 .kpi-row {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(270px, 1fr));
   gap: 14px;
   margin-bottom: 26px;
 }
+.stat-row {
+  display: flex; justify-content: space-between; gap: 10px;
+  margin: 10px 0; padding: 10px 0;
+  border-top: 1px solid var(--border); border-bottom: 1px solid var(--border);
+}
+.stat-label { font-size: 11.5px; color: var(--text-secondary); white-space: nowrap; }
+.stat-value { font-size: 17px; font-weight: 700; color: var(--text-primary); font-variant-numeric: tabular-nums; }
 .kpi-card {
   background: var(--surface);
   border-radius: var(--radius);
@@ -154,24 +180,15 @@ html, body {
   background: var(--accent);
   opacity: 0.85;
 }
-.kpi-icon {
-  width: 30px; height: 30px;
-  border-radius: 8px;
-  background: var(--accent-soft);
-  color: var(--accent);
-  display: flex; align-items: center; justify-content: center;
-  font-size: 14px;
-  margin-bottom: 10px;
-}
 .kpi-label {
   font-size: 11.5px;
   text-transform: uppercase;
   letter-spacing: 0.06em;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   font-weight: 700;
 }
 .kpi-value {
-  font-size: 24px;
+  font-size: 20px;
   font-weight: 800;
   color: var(--text-primary);
   margin: 3px 0 2px 0;
@@ -223,37 +240,29 @@ html, body {
 }
 .custom-tabs .nav-tabs { border-bottom: none !important; margin-bottom: 20px; }
 
-/* ---------- Strategy filter chips ---------- */
+/* ---------- Strategy filter chips ----------
+   Bootstrap pulls each checkbox 1.5em to the left of its .form-check box; inside
+   a chip that lands it on top of the previous chip, so that offset is removed. */
+.chart-controls { display: flex; flex-wrap: wrap; gap: 14px 24px; margin-bottom: 16px; }
+.strategy-filter { display: flex; flex-wrap: wrap; gap: 8px; }
 .strategy-filter .form-check {
   display: inline-flex;
   align-items: center;
-  margin: 0 8px 8px 0;
+  gap: 7px;
+  min-height: 0;
+  margin: 0;
   border: 1.5px solid var(--border);
   border-radius: 999px;
-  padding: 5px 12px 5px 10px;
+  padding: 5px 13px 5px 10px;
   background: var(--surface);
   transition: all 0.2s ease;
   cursor: pointer;
 }
 .strategy-filter .form-check:hover { border-color: var(--border-strong); background: var(--surface-alt); }
-.strategy-filter .form-check:has(input:checked) {
-  background: var(--accent-dark);
-  border-color: var(--accent-dark);
-}
-.strategy-filter .form-check:has(input:checked) label {
-  color: #fff !important;
-  font-weight: 600;
-}
-.strategy-filter label {
-  font-size: 13px;
-  color: var(--text-secondary);
-  margin-left: 6px;
-  cursor: pointer;
-}
-.strategy-filter input[type="checkbox"] {
-  accent-color: var(--accent);
-  cursor: pointer;
-}
+.strategy-filter .form-check .form-check-input { float: none; margin: 0; flex: none; cursor: pointer; }
+.strategy-filter .form-check:has(input:checked) { background: var(--accent-dark); border-color: var(--accent-dark); }
+.strategy-filter .form-check:has(input:checked) label { color: #fff !important; font-weight: 600; }
+.strategy-filter label { font-size: 13px; color: var(--text-secondary); margin: 0; cursor: pointer; }
 
 /* ---------- Buttons ---------- */
 .btn-ghost {
@@ -273,9 +282,12 @@ html, body {
 }
 
 /* ---------- Radio / sub-nav button group ---------- */
+.chart-toggle { display: flex; }
 .chart-toggle .form-check {
-  display: inline-block;
-  margin-right: 4px;
+  position: relative;
+  min-height: 0;
+  margin: 0 0 0 -1px;
+  padding: 0;
 }
 .chart-toggle label {
   border: 1px solid var(--border);
@@ -293,7 +305,9 @@ html, body {
   border-color: var(--accent-dark);
   color: #fff;
 }
-.chart-toggle input[type="radio"] { display: none; }
+/* Hidden from view, still reachable by keyboard. */
+.chart-toggle input[type="radio"] { position: absolute; opacity: 0; margin: 0; pointer-events: none; }
+.chart-toggle .form-check:has(input:focus-visible) label { outline: 2px solid var(--accent); outline-offset: 1px; }
 
 /* ---------- DataTables ---------- */
 .dash-table-container {
@@ -385,22 +399,23 @@ html, body {
 /* ---------- Responsive ---------- */
 @media (max-width: 768px) {
   .app-shell { padding: 16px 14px 40px 14px; }
-  .kpi-row { grid-template-columns: repeat(2, 1fr); }
   .app-title { font-size: 21px; }
+  .section-card { padding: 18px 16px; }
+  .takeaway { padding: 14px 16px; }
+  .takeaway-text { font-size: 16px; }
+  .custom-tabs .nav-link { padding: 7px 13px !important; margin-right: 2px; }
+  /* Let names and headers wrap so the numbers show without scrolling first. */
+  .dash-spreadsheet-container .dash-spreadsheet-inner th,
+  .dash-spreadsheet-container .dash-spreadsheet-inner td {
+    white-space: normal !important; min-width: 84px !important; padding: 8px 10px !important;
+  }
 }
-/* ---------- KPI row: balanced at every width (no orphan card) ---------- */
-@media (min-width: 1000px) {
-  .kpi-row { grid-template-columns: repeat(5, minmax(0, 1fr)); }
-}
-@media (min-width: 640px) and (max-width: 999px) {
-  /* 3 on top, 2 below, both rows full width */
-  .kpi-row { grid-template-columns: repeat(6, minmax(0, 1fr)); }
-  .kpi-row > .kpi-card { grid-column: span 2; }
-  .kpi-row > .kpi-card:nth-child(n+4) { grid-column: span 3; }
+/* Four cards: 4 across, 2 x 2, or stacked; never three and one. */
+@media (min-width: 640px) and (max-width: 1179px) {
+  .kpi-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 639px) {
-  .kpi-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .kpi-row > .kpi-card:last-child:nth-child(odd) { grid-column: 1 / -1; }
+  .kpi-row { grid-template-columns: minmax(0, 1fr); }
 }
 
 /* ---------- Factor-attribution significance legend ---------- */

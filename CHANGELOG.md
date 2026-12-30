@@ -80,3 +80,26 @@ These are fixes to the maths, not new strategies. The stock-picking rules did no
 `tests/test_backtest.py` checks each of these on two or three made-up stocks, with the arithmetic
 written out so it can be followed with a calculator. `tests/made_up_data.py` runs the whole refresh
 offline on random data. Its output is labelled as made-up and the data check refuses to publish it.
+
+### Part 2: Honest headlines
+
+- *What was wrong:* the top cards named the best strategy for each measure in green, with no risk
+  next to the return. Momentum's 17.5% a year was shown without saying it had just had the worst
+  drop of its whole history. Green also implied the results were proven, when no strategy's alpha
+  passes a standard significance test.
+- *What changed:*
+  - One sentence at the top states the main finding. It is written from the data at each refresh,
+    so it changes if the facts do.
+  - Every card shows yearly return, worst drop and the current drop from peak together, for the
+    leading strategies and for SPY.
+  - Green appears on a return only if that strategy's alpha is statistically significant (t-statistic
+    of 2 or more). Bars on the alpha chart are grey unless significant. Strategy Explorer no longer
+    colours differences green and red.
+  - The attribution tab says that testing seven strategies at once gives about a 30% chance of at
+    least one false positive (1 - 0.95^7, treating the tests as independent).
+  - The universe note now gives data coverage at the start (74%) as well as now (99%), instead of
+    calling the remaining survivorship bias "a little".
+- *Display fixes:* filter checkboxes no longer sit on top of each other. The pie uses seven distinct
+  colours plus grey for "Other" and never repeats one; the treemap still shows every holding. The
+  hindsight chart is now horizontal so its labels can be read on a phone. The correlation chart was
+  described as monthly but uses daily returns, so the label was corrected.

@@ -31,6 +31,7 @@ from dash.dash_table.Format import Format, Scheme
 from smart_beta_etf_builder import (
     CFG, run_pipeline, PerformanceAnalytics, FamaFrenchAnalytics, average_turnover,
     generate_investment_memo, generate_education_content,
+    build_takeaway, significant_alphas, BENCHMARK_ROW, SIGNIFICANCE_T,
 )
 
 # -----------------------------------------------------------------------------
@@ -94,6 +95,7 @@ if os.path.exists(CACHE_PATH):
     # Older caches have no T-bill history; metrics then use the fixed fallback rate.
     _rf = _cache.get("risk_free")
     RISK_FREE = _pairs_to_series(_rf["monthly"]) if _rf else None
+    IS_SYNTHETIC = bool(_cache.get("synthetic"))
 else:
     print("No pipeline_cache.json found — running pipeline live (needs internet access).")
     PIPELINE = run_pipeline(CFG)
@@ -108,6 +110,7 @@ else:
                      "log": PIPELINE.get("universe_log", [])}
     COMPARISON_LABEL, COMPARISON_CURVES = "Hindsight universe", {}
     RISK_FREE = PIPELINE["risk_free"]
+    IS_SYNTHETIC = False
 
 ANALYTICS = PerformanceAnalytics(CFG, RISK_FREE)
 STRATEGY_NAMES = list(PIPELINE["results"].keys())
@@ -128,7 +131,7 @@ METRICS_DF = pd.DataFrame(_rows).set_index("Strategy").round(4).reset_index()
 
 FF_DF = FF_DF_RAW.round(4).reset_index() if not FF_DF_RAW.empty else FF_DF_RAW
 
-MEMO_TEXT = generate_investment_memo(METRICS_DF.set_index("Strategy"))
+MEMO_TEXT = generate_investment_memo(METRICS_DF.set_index("Strategy"), FF_DF_RAW)
 EDUCATION_TEXT = generate_education_content()
 
 COLORS = {
@@ -136,6 +139,16 @@ COLORS = {
     "Value": "#C44E52", "Quality": "#8172B2", "Multi-Factor": "#937860",
     "Minimum Variance (Optimized)": "#DA8BC3",
 }
+
+# Shorter labels for chart axes, where the full name doesn't fit a phone.
+SHORT_NAMES = {"Minimum Variance (Optimized)": "Min Variance (Opt.)"}
+
+# Pie slices: seven distinct colours in a colour-blind-safe order, then grey for
+# "Other". More holdings than colours get folded into Other, never a repeated colour.
+PIE_COLORS = ["#257DE0", "#F47230", "#00B894", "#F2A600", "#EE7FAC", "#008A17", "#6A4CE2"]
+PIE_TEXT = ["#FFFFFF", "#10151F", "#10151F", "#10151F", "#10151F", "#FFFFFF", "#FFFFFF"]
+PIE_OTHER, PIE_OTHER_TEXT = "#C9CDD6", "#10151F"
+NEUTRAL_BAR = "#A9AFBB"
 
 # One-line hover definitions shown when you hover over a column header.
 METRIC_DEFINITIONS = {
@@ -145,6 +158,7 @@ METRIC_DEFINITIONS = {
     "Sharpe": "Sharpe Ratio — return above the T-bill rate per unit of total risk taken; higher is generally better.",
     "Sortino": "Sortino Ratio — like Sharpe, but risk only counts days that fell short of the T-bill rate.",
     "Max Drawdown": "The worst peak-to-trough loss the portfolio experienced at any point in the backtest.",
+    "Drop From Peak": "How far below its highest value the portfolio is right now.",
     "Calmar": "Calmar Ratio — annual return divided by the worst drawdown; a 'return per unit of pain' measure.",
     "Information Ratio": "How consistently a strategy beat SPY, adjusted for how much it deviated from SPY to do so.",
     "Avg Turnover": "The average share of the portfolio replaced at each monthly rebalance (not counting the initial purchase); higher turnover means more trading costs.",
@@ -240,11 +254,10 @@ _PCT_1 = Format(precision=1, scheme=Scheme.percentage)
 _FIXED_2 = Format(precision=2, scheme=Scheme.fixed)
 _INT = Format(precision=0, scheme=Scheme.fixed)
 
-_METRIC_PCT_COLS = {"CAGR", "Ann. Volatility", "Max Drawdown", "Avg Turnover"}
+_METRIC_PCT_COLS = {"CAGR", "Ann. Volatility", "Max Drawdown", "Drop From Peak", "Avg Turnover"}
 _FF_PAIRS = [("Annualized Alpha", "Alpha t-stat")] + [
     (f"Beta ({f})", f"t-stat ({f})") for f in ("Mkt-RF", "SMB", "HML", "RMW", "CMA")
 ]
-SIGNIFICANCE_T = 2.0
 _STRATEGY_COL_LEFT = [{"if": {"column_id": "Strategy"}, "textAlign": "left", "fontWeight": 500}]
 
 
@@ -378,40 +391,61 @@ def _base_figure(title, yaxis_title, y_percent=False, height=440):
     return fig
 
 
-def _kpi_card(icon, label, value, sub, positive=None, delay_class=""):
-    value_class = "kpi-value" + (" kpi-positive" if positive is True else
-                                  " kpi-negative" if positive is False else "")
+# ---- Headline: one sentence, then return next to risk for the strategies that lead on something ----
+_metrics = METRICS_DF.set_index("Strategy")
+_strategies = _metrics.drop(index=BENCHMARK_ROW)
+_significant = significant_alphas(FF_DF_RAW)
+
+takeaway = html.Div([
+    html.Div("Main takeaway", className="kpi-label"),
+    html.P(build_takeaway(_metrics, FF_DF_RAW, CFG.start_date), className="takeaway-text"),
+], className="takeaway fade-in")
+
+
+def _significance_note(name):
+    if name == BENCHMARK_ROW:
+        return "The bar every strategy has to clear"
+    if _significant is None:
+        return "Alpha not tested in this snapshot"
+    t = FF_DF_RAW.loc[name, "Alpha t-stat"]
+    if name in _significant:
+        return f"Alpha is statistically significant (t\u00a0=\u00a0{t:.1f})"
+    return f"Alpha is not statistically significant (t\u00a0=\u00a0{t:.1f})"
+
+
+def _headline_card(labels, name, delay_class):
+    """Return, worst drop and current drop side by side. Green is reserved for a
+    return whose alpha is statistically significant."""
+    row = _metrics.loc[name]
+    proven = bool(_significant) and name in _significant
+
+    def stat(label, value, extra=""):
+        return html.Div([html.Div(label, className="stat-label"),
+                         html.Div(value, className=f"stat-value {extra}")])
+
     return html.Div([
-        html.Div(html.I(className=f"bi {icon}"), className="kpi-icon"),
-        html.Div(label, className="kpi-label"),
-        html.Div(value, className=value_class),
-        html.Div(sub, className="kpi-sub"),
+        html.Div(" + ".join(labels), className="kpi-label"),
+        html.Div(name, className="kpi-value"),
+        html.Div([
+            stat("Return / yr", f"{row['CAGR']:.1%}", "kpi-positive" if proven else ""),
+            stat("Worst drop", f"{row['Max Drawdown']:.1%}"),
+            stat("From peak now", f"{row['Drop From Peak']:.1%}"),
+        ], className="stat-row"),
+        html.Div(_significance_note(name), className="kpi-sub"),
     ], className=f"kpi-card fade-in {delay_class}")
 
 
-# ---- Headline KPI stats, derived from the already-computed METRICS_DF ----
-_by_strategy = METRICS_DF[METRICS_DF["Strategy"] != "SPY (Benchmark)"].set_index("Strategy")
-_best_sharpe_name = _by_strategy["Sharpe"].idxmax()
-_best_sharpe_val = _by_strategy.loc[_best_sharpe_name, "Sharpe"]
-_best_cagr_name = _by_strategy["CAGR"].idxmax()
-_best_cagr_val = _by_strategy.loc[_best_cagr_name, "CAGR"]
-_best_dd_name = _by_strategy["Max Drawdown"].idxmax()  # least negative = shallowest
-_best_dd_val = _by_strategy.loc[_best_dd_name, "Max Drawdown"]
-_spy_sharpe = METRICS_DF.set_index("Strategy").loc["SPY (Benchmark)", "Sharpe"]
+# A strategy that leads on two measures gets one card with both labels.
+_leaders = {}
+for _label, _name in [("Highest return", _strategies["CAGR"].idxmax()),
+                      ("Best Sharpe", _strategies["Sharpe"].idxmax()),
+                      ("Smallest worst drop", _strategies["Max Drawdown"].idxmax())]:
+    _leaders.setdefault(_name, []).append(_label)
+_leaders[BENCHMARK_ROW] = ["Benchmark"]
 
-kpi_row = html.Div([
-    _kpi_card("bi-trophy", "Best Risk-Adjusted Return", _best_sharpe_name,
-              f"Sharpe {_best_sharpe_val:.2f}", positive=True, delay_class="fade-in-1"),
-    _kpi_card("bi-graph-up-arrow", "Highest CAGR", _best_cagr_name,
-              f"{_best_cagr_val:.1%} / yr", positive=True, delay_class="fade-in-2"),
-    _kpi_card("bi-shield-check", "Shallowest Drawdown", _best_dd_name,
-              f"{_best_dd_val:.1%} worst decline", positive=True, delay_class="fade-in-3"),
-    _kpi_card("bi-bar-chart-line", "SPY Benchmark Sharpe", f"{_spy_sharpe:.2f}",
-              "S&P 500 buy-and-hold", delay_class="fade-in-4"),
-    _kpi_card("bi-clock-history", "Strategies Tracked", str(len(STRATEGY_NAMES)),
-              (f"Top {CFG.pit_top_n} point-in-time S&P 500" if CFG.universe_mode == "pit"
-               else "vs. 1 benchmark"), delay_class="fade-in-5"),
-], className="kpi-row")
+kpi_row = html.Div([_headline_card(labels, name, f"fade-in-{i}")
+                    for i, (name, labels) in enumerate(_leaders.items(), start=1)],
+                   className="kpi-row")
 
 # ---- Author / project info (edit here) ----
 AUTHOR = {
@@ -436,7 +470,7 @@ header = html.Div([
         html.H1([html.I(className="bi bi-graph-up-arrow", style={"color": "#1652F0",
                                                                    "marginRight": "10px"}),
                  "Smart Beta ETF Builder"], className="app-title"),
-        html.P(f"Institutional-style factor ETF research — backtested {CFG.start_date} to "
+        html.P(f"Factor ETF research — backtested {CFG.start_date} to "
                f"{CFG.end_date} vs. SPY" + (f", on a point-in-time S&P 500 universe."
                                              if CFG.universe_mode == "pit" else "."),
                className="app-subtitle"),
@@ -461,27 +495,40 @@ def _build_correlation_figure():
     curves = {name: PIPELINE["results"][name]["equity_curve"].pct_change() for name in STRATEGY_NAMES}
     curves["SPY"] = BENCH_CURVE.pct_change()
     corr = pd.DataFrame(curves).dropna().corr()
+    labels = [SHORT_NAMES.get(c, c) for c in corr.columns]
     fig = go.Figure(data=go.Heatmap(
-        z=corr.values, x=corr.columns, y=corr.columns, colorscale="Blues", zmid=0,
+        z=corr.values, x=labels, y=labels, colorscale="Blues", zmin=0, zmax=1, showscale=False,
+        xgap=2, ygap=2,
         text=corr.round(2).values, texttemplate="%{text}",
         hovertemplate="%{x} vs %{y}: %{z:.2f}<extra></extra>",
     ))
+    fig.update_xaxes(tickangle=-90)
+    fig.update_yaxes(autorange="reversed")
     fig.update_layout(template="plotly_white", height=460, font=PLOTLY_FONT,
-                       margin=dict(l=20, r=20, t=20, b=20),
+                       margin=dict(l=20, r=10, t=10, b=20),
                        plot_bgcolor="white", paper_bgcolor="white")
     return fig
 
 
 def _build_alpha_figure():
-    df = FF_DF.set_index("Strategy")["Annualized Alpha"].sort_values()
-    colors = ["#16A34A" if v >= 0 else "#DC2626" for v in df.values]
+    df = FF_DF.set_index("Strategy")[["Annualized Alpha", "Alpha t-stat"]].sort_values("Annualized Alpha")
+    # Colour is a claim: only significant alphas get one.
+    colors = [NEUTRAL_BAR if abs(t) < SIGNIFICANCE_T else "#16A34A" if a > 0 else "#DC2626"
+              for a, t in df.values]
     fig = go.Figure(go.Bar(
-        x=df.values, y=df.index, orientation="h", marker_color=colors,
-        text=[f"{v:.1%}" for v in df.values], textposition="outside",
+        x=df["Annualized Alpha"],
+        y=[f"{SHORT_NAMES.get(n, n)}  (t = {t:.1f})" for n, t in df["Alpha t-stat"].items()],
+        orientation="h", marker_color=colors, cliponaxis=False,
+        text=[f"{a:.1%}" for a in df["Annualized Alpha"]], textposition="outside",
+        hovertemplate="%{y}: %{x:.1%}<extra></extra>",
     ))
     fig.add_vline(x=0, line_color="#D6D9E0")
+    lo, hi = min(df["Annualized Alpha"].min(), 0), max(df["Annualized Alpha"].max(), 0)
+    room = hi - lo   # space for the value labels on a phone
+    fig.update_yaxes(automargin=True)
     fig.update_layout(template="plotly_white", height=360, font=PLOTLY_FONT,
-                       margin=dict(l=170, r=50, t=20, b=40), xaxis_tickformat=".0%",
+                       margin=dict(l=10, r=10, t=20, b=40), xaxis_tickformat=".0%",
+                       xaxis_range=[lo - (0.5 * room if lo < 0 else 0), hi + 0.3 * room],
                        plot_bgcolor="white", paper_bgcolor="white")
     return fig
 
@@ -509,20 +556,26 @@ def _build_bias_table():
 
 
 def _build_bias_figure(df):
+    # Horizontal, so strategy names and values stay readable on a phone.
+    names = [SHORT_NAMES.get(n, n) for n in df["Strategy"]]
     fig = go.Figure()
-    fig.add_trace(go.Bar(x=df["Strategy"], y=df["CAGR (hindsight list)"], name=COMPARISON_LABEL,
-                         marker_color="#D6D9E0",
-                         text=[f"{v:.1%}" for v in df["CAGR (hindsight list)"]], textposition="outside"))
-    fig.add_trace(go.Bar(x=df["Strategy"], y=df["CAGR (point-in-time)"],
-                         name=f"Point-in-time top {CFG.pit_top_n} S&P 500", marker_color="#1652F0",
-                         text=[f"{v:.1%}" for v in df["CAGR (point-in-time)"]], textposition="outside"))
+    for col, label, color, ink in [
+            ("CAGR (point-in-time)", f"Point-in-time top {CFG.pit_top_n} S&P 500", "#1652F0", "#FFFFFF"),
+            ("CAGR (hindsight list)", COMPARISON_LABEL, "#C9CDD6", "#10151F")]:
+        fig.add_trace(go.Bar(y=names, x=df[col], name=label, orientation="h", marker_color=color,
+                             text=[f"{v:.1%}" for v in df[col]], textposition="inside",
+                             insidetextanchor="end", insidetextfont=dict(color=ink),
+                             hovertemplate="%{y}: %{x:.1%}<extra>" + label + "</extra>"))
     spy_cagr = ANALYTICS.compute_metrics(BENCH_CURVE)["CAGR"]
-    fig.add_hline(y=spy_cagr, line_dash="dash", line_color="#10151F",
-                  annotation_text=f"SPY {spy_cagr:.1%}", annotation_position="top left")
-    fig.update_layout(barmode="group", template="plotly_white", height=400, font=PLOTLY_FONT,
-                      yaxis_tickformat=".0%", yaxis_title="CAGR",
-                      margin=dict(l=50, r=20, t=30, b=60), plot_bgcolor="white", paper_bgcolor="white",
-                      legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0))
+    fig.add_vline(x=spy_cagr, line_dash="dash", line_color="#10151F", layer="below",
+                  annotation_text=f"SPY {spy_cagr:.1%}", annotation_position="top")
+    fig.update_yaxes(autorange="reversed", automargin=True)
+    fig.update_xaxes(range=[min(0, df["CAGR (point-in-time)"].min()),
+                            max(df["CAGR (hindsight list)"].max(), spy_cagr) * 1.05])
+    fig.update_layout(barmode="group", bargap=0.3, template="plotly_white", height=460, font=PLOTLY_FONT,
+                      xaxis_tickformat=".0%", xaxis_title="CAGR",
+                      margin=dict(l=10, r=10, t=30, b=40), plot_bgcolor="white", paper_bgcolor="white",
+                      legend=dict(orientation="h", yanchor="top", y=-0.16, x=0, traceorder="normal"))
     return fig
 
 
@@ -532,10 +585,11 @@ def _universe_coverage_text():
         return ""
     members = sum(r[1] for r in log) / len(log)
     priced = sum(r[2] / r[1] for r in log if r[1]) / len(log)
+    first, last = (r[2] / r[1] for r in (log[0], log[-1]))
     return (f"Each month the universe is the {CFG.pit_top_n} most-traded stocks among that month's "
             f"S&P 500 members (~{members:.0f} names). On average {priced:.0%} of members had usable "
-            f"free price data; the rest are mostly acquired or delisted companies, so a little "
-            f"survivorship bias remains.")
+            f"free price data, from {first:.0%} at the start to {last:.0%} now. The rest are mostly "
+            f"acquired or delisted companies, so some survivorship bias remains, especially early on.")
 
 
 BIAS_DF = _build_bias_table() if COMPARISON_CURVES else pd.DataFrame()
@@ -587,10 +641,7 @@ performance_tab = html.Div([
         html.P("Toggle chart type, filter strategies, and click any point on the chart to "
                "drill into that month's holdings on the Allocation tab.",
                className="section-desc"),
-        dbc.Row([
-            dbc.Col(chart_toggle, width="auto"),
-            dbc.Col(strategy_filter, width=True),
-        ], className="mb-3", justify="start"),
+        html.Div([chart_toggle, strategy_filter], className="chart-controls"),
         dcc.Loading(dcc.Graph(id="main-chart", config=CHART_CONFIG), type="circle", color="#1652F0"),
     ], className="section-card"),
 
@@ -695,7 +746,7 @@ allocation_tab = html.Div([
 
     html.Div([
         html.Div("Strategy Correlation Matrix", className="section-title"),
-        html.P("How similarly each strategy's monthly returns move relative to the others and to SPY.",
+        html.P("How similarly each strategy's daily returns move relative to the others and to SPY (1.00 = in lockstep).",
                className="section-desc"),
         dcc.Graph(figure=CORR_FIGURE, config=CHART_CONFIG),
     ], className="section-card"),
@@ -707,11 +758,13 @@ attribution_tab = html.Div([
     html.Div([
         html.Div("Fama-French 5-Factor Attribution", className="section-title"),
         html.P("Annualized alpha and factor loadings vs. Mkt-RF, SMB, HML, RMW, CMA. Hover any "
-               "column header for a definition.", className="section-desc"),
+               "column header for a definition. With seven strategies tested at once, there is roughly a "
+               "30% chance that at least one looks significant by luck alone.", className="section-desc"),
         html.Div([
-            html.Span(className="sig-swatch sig-swatch-accent"), "Statistically significant (|t| ≥ 2)",
-            html.Span(className="sig-swatch sig-swatch-positive"), "Significant positive alpha",
-            html.Span(className="sig-swatch sig-swatch-negative"), "Significant negative alpha",
+            html.Span([html.Span(className=f"sig-swatch sig-swatch-{kind}"), text]) for kind, text in [
+                ("accent", "Statistically significant (|t| ≥ 2)"),
+                ("positive", "Significant positive alpha"),
+                ("negative", "Significant negative alpha")]
         ], className="sig-legend"),
         (dash_table.DataTable(
             id="ff-table",
@@ -734,8 +787,8 @@ attribution_tab = html.Div([
 
     (html.Div([
         html.Div("Annualized Alpha by Strategy", className="section-title"),
-        html.P("Extra return not explained by market or factor exposure — positive means "
-               "genuine outperformance beyond what the five factors predict.",
+        html.P("Return not explained by the five factors. Grey bars are not statistically "
+               "significant (|t| below 2): the estimate is too noisy to tell apart from zero.",
                className="section-desc"),
         dcc.Graph(figure=_build_alpha_figure(), config=CHART_CONFIG),
     ], className="section-card") if not FF_DF.empty else html.Div()),
@@ -779,7 +832,12 @@ footer = html.Div([
              className="footer-disclaimer"),
 ])
 
-app.layout = html.Div(html.Div([header, kpi_row, tabs, footer], className="app-shell"))
+# Only caches built by tests/made_up_data.py carry this flag.
+synthetic_banner = html.Div("MADE-UP DATA: this preview was built from random numbers, not market data.",
+                            className="synthetic-banner") if IS_SYNTHETIC else None
+
+app.layout = html.Div(html.Div([synthetic_banner, header, takeaway, kpi_row, tabs, footer],
+                               className="app-shell"))
 
 
 # -----------------------------------------------------------------------------
@@ -876,12 +934,17 @@ def update_allocation_chart(strategy, view_type, selected_date):
         ))
         fig.update_layout(margin=dict(l=10, r=10, t=50, b=10))
     else:
-        if len(weights) > 15:   # keep the donut readable for 25-50 holdings
-            weights = pd.concat([weights.head(15),
-                                 pd.Series({f"Other ({len(weights) - 15})": weights.iloc[15:].sum()})])
+        n = len(PIE_COLORS)
+        colors, text_colors = PIE_COLORS[:len(weights)], PIE_TEXT[:len(weights)]
+        if len(weights) > n:   # the treemap view shows every holding
+            weights = pd.concat([weights.head(n),
+                                 pd.Series({f"Other ({len(weights) - n})": weights.iloc[n:].sum()})])
+            colors, text_colors = colors + [PIE_OTHER], text_colors + [PIE_OTHER_TEXT]
         fig = go.Figure(data=[go.Pie(
             labels=weights.index, values=weights.values, hole=0.45, sort=False,
-            marker=dict(line=dict(color="white", width=2)),
+            marker=dict(colors=colors, line=dict(color="white", width=2)),
+            textinfo="label+percent", texttemplate="%{label}<br>%{percent:.1%}", textposition="inside",
+            insidetextfont=dict(color=text_colors), insidetextorientation="horizontal",
             hovertemplate="%{label}: %{value:.1%}<extra></extra>",
         )])
         fig.update_layout(margin=dict(l=20, r=20, t=50, b=20))
@@ -890,7 +953,7 @@ def update_allocation_chart(strategy, view_type, selected_date):
         title=dict(text=f"{strategy} — {use_date.date()}", font=dict(size=14, family="Inter", color="#10151F")),
         template="plotly_white", height=480, font=PLOTLY_FONT,
         plot_bgcolor="white", paper_bgcolor="white", transition=PLOTLY_TRANSITION,
-        legend=dict(font=dict(size=11)),
+        legend=dict(font=dict(size=11), orientation="h", y=-0.05, x=0.5, xanchor="center"),
     )
     return fig, banner_text, banner_style
 
@@ -941,31 +1004,31 @@ def update_strategy_explorer(strategy, compare):
         def _diff_card(label, v1, v2, fmt):
             delta = v1 - v2
             arrow = "bi-arrow-up-short" if delta > 0 else ("bi-arrow-down-short" if delta < 0 else "bi-dash")
-            cls = "kpi-positive" if delta > 0 else ("kpi-negative" if delta < 0 else "")
             return html.Div([
                 html.Div(label, className="kpi-label"),
                 html.Div(f"{fmt.format(v1)} vs {fmt.format(v2)}", className="kpi-value",
                           style={"fontSize": "16px"}),
                 html.Div([html.I(className=f"bi {arrow}"), f" {fmt.format(abs(delta))} difference"],
-                          className=f"kpi-sub {cls}"),
-            ], className="app-card", style={"flex": "1"})
+                          className="kpi-sub"),   # no colour: a gap isn't evidence of skill
+            ], className="app-card", style={"flex": "1 1 150px"})
 
         kpis = html.Div([
             _diff_card("Sharpe Ratio", m1["Sharpe"], m2["Sharpe"], "{:.2f}"),
             _diff_card("CAGR", m1["CAGR"], m2["CAGR"], "{:.1%}"),
             _diff_card("Max Drawdown", m1["Max Drawdown"], m2["Max Drawdown"], "{:.1%}"),
-        ], style={"display": "flex", "gap": "12px", "margin": "16px 0"}, className="fade-in")
+        ], style={"display": "flex", "flexWrap": "wrap", "gap": "12px", "margin": "16px 0"}, className="fade-in")
     else:
         fig = go.Figure(data=[go.Bar(
             x=weights.values[::-1], y=tickers[::-1], orientation="h",
             marker_color=COLORS.get(strategy, "#1652F0"),
             text=[f"{w:.1%}" for w in weights.values[::-1]], textposition="outside",
         )])
-        fig.update_layout(title=dict(text=f"{strategy} — Current Top Holdings (as of {latest_date.date()})",
+        fig.update_layout(title=dict(text=f"{strategy} — top holdings, {latest_date.date()}",
                                       font=dict(size=14, family="Inter", color="#10151F")))
 
     fig.update_layout(template="plotly_white", height=440, font=PLOTLY_FONT,
-                       margin=dict(l=70, r=40, t=50, b=40), xaxis_title="Portfolio Weight",
+                       margin=dict(l=60, r=10, t=50, b=40), xaxis_title="Portfolio Weight",
+                       xaxis_range=[0, max(max(t.x) for t in fig.data) * 1.2],
                        xaxis_tickformat=".0%", transition=PLOTLY_TRANSITION,
                        plot_bgcolor="white", paper_bgcolor="white")
     return description, kpis, fig

@@ -1,5 +1,5 @@
 # Smart Beta ETF Builder
-### Designing, Backtesting, and Reporting on an Institutional-Grade Factor ETF
+### Designing, Backtesting, and Reporting on a Factor ETF
 
 **Live dashboard:** https://brandonkuenne7.pythonanywhere.com/ — data refreshes automatically each month.
 
