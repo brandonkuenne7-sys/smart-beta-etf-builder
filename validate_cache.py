@@ -51,6 +51,9 @@ def validate(cache: dict, previous: dict | None) -> list[str]:
     if errors:
         return errors
 
+    if cache.get("synthetic"):
+        errors.append("this cache was built from made-up data and must never be published")
+
     end = _day(cache["end_date"])
 
     names = set(cache["results"])
@@ -77,6 +80,17 @@ def validate(cache: dict, previous: dict | None) -> list[str]:
             errors.append(f"{name}: Sharpe {sharpe:.2f} outside plausible range {SHARPE_RANGE}")
         if not CAGR_RANGE[0] <= cagr <= CAGR_RANGE[1]:
             errors.append(f"{name}: CAGR {cagr:.1%} outside plausible range {CAGR_RANGE}")
+
+    # Every curve, SPY included, must start on the same day at the same value.
+    if "risk_free" in cache:
+        starts = {name: (pairs[0][0][:10], round(pairs[0][1], 10)) for name, pairs in curves.items() if pairs}
+        if len(set(starts.values())) != 1 or next(iter(starts.values()))[1] != 1.0:
+            errors.append(f"curves don't share the same $1 starting point: {starts}")
+        rf = cache["risk_free"]
+        if not rf:
+            errors.append("no T-bill history (Sharpe / Sortino would fall back to a fixed rate)")
+        elif any(not (math.isfinite(v) and -0.02 <= v <= 0.20) for _, v in rf["monthly"]):
+            errors.append("T-bill history contains implausible rates")
 
     for name, res in cache["results"].items():
         wh = res.get("weight_history") or {}
@@ -126,6 +140,30 @@ def validate(cache: dict, previous: dict | None) -> list[str]:
             if len(pairs) < MIN_TRADING_DAYS or not all(math.isfinite(v) and v > 0 for _, v in pairs):
                 errors.append(f"hindsight comparison: {name} curve is short or invalid")
 
+    xray = cache.get("xray")
+    if xray is not None:
+        for ticker, fund in xray.get("funds", {}).items():
+            reg = fund["regression"]
+            a, market = reg["alpha"], reg["betas"]["Mkt-RF"]["value"]
+            if not (0.3 <= reg["r_squared"] <= 1.0 and 0.3 <= market <= 1.7):
+                errors.append(f"X-ray {ticker}: R-squared {reg['r_squared']:.2f} / market exposure "
+                              f"{market:.2f} not plausible for a US stock fund")
+            if not a["low"] <= a["value"] <= a["high"]:
+                errors.append(f"X-ray {ticker}: alpha is outside its own range")
+            if not (abs(a["value"]) < 0.15 and -0.9 < fund["drawdown"]["worst"] < 0):
+                errors.append(f"X-ray {ticker}: alpha or worst drop not plausible")
+            if len(fund["questions"]) != 5:
+                errors.append(f"X-ray {ticker}: expected 5 questions, got {len(fund['questions'])}")
+
+    review = cache.get("drawdown_review")
+    if review is not None:
+        total = sum(s["contribution"] for s in review["stocks"]) + review["costs"]
+        if abs(total - review["drop"]) > 1e-6:
+            errors.append(f"drawdown review: contributions add up to {total:.2%}, not the {review['drop']:.2%} drop")
+        by_sector = sum(s["contribution"] for s in review["sectors"]) + review["costs"]
+        if abs(by_sector - review["drop"]) > 1e-6:
+            errors.append(f"drawdown review: sectors add up to {by_sector:.2%}, not {review['drop']:.2%}")
+
     if previous:
         prev_last = _day(previous["benchmark_curve"][-1][0])
         new_last = _day(cache["benchmark_curve"][-1][0])
@@ -154,6 +192,24 @@ def main():
         for e in errors:
             print(f"  - {e}")
         sys.exit(1)
+
+    funds = cache.get("xray", {}).get("funds", {})
+    print(f"  [check] Manager X-Ray: {', '.join(funds)}" if funds else
+          "  [check] no Manager X-Ray data: that tab will stay hidden")
+
+    review = cache.get("drawdown_review")
+    if review:
+        unknown = sum(s["start_weight"] for s in review["sectors"] if s["sector"] == "Unclassified")
+        print(f"  [check] What Went Wrong: {review['peak']} to {review['low']}, {review['drop']:.1%}; "
+              f"{unknown:.0%} of the starting portfolio has no industry code")
+    else:
+        print("  [check] no drawdown review: that tab will stay hidden")
+
+    # Not an error, but worth a human look: each of these rests on a rule of thumb.
+    events = {(e["ticker"], e["date"], e["treatment"], e["return"])
+              for log in (cache.get("delistings") or {}).values() for e in log}
+    for ticker, day, treatment, ret in sorted(events, key=lambda e: e[1]):
+        print(f"  [check] {ticker} stopped trading {day} while held: {treatment} ({ret:+.0%})")
 
     last = cache["benchmark_curve"][-1][0][:10]
     print(f"Cache OK: {len(cache['results'])} strategies, data through {last}, "

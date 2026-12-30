@@ -1,6 +1,6 @@
 # =============================================================================
 # SMART BETA ETF BUILDER
-# Designing, Backtesting, and Reporting on an Institutional-Grade Factor ETF
+# Designing, Backtesting, and Reporting on a Factor ETF
 #
 # Structured as Google Colab cells. Each "# %% CELL N" marker below is meant
 # to be pasted into its own Colab cell (Colab recognizes the "# %%" syntax as
@@ -115,7 +115,20 @@ class Config:
     max_position_weight: float = 0.10  # single-name cap for factor-weighted portfolios
     transaction_cost_bps: float = 10.0  # 10 bps per unit of one-way turnover
     max_missing_pct: float = 0.10      # drop tickers missing more than this fraction of data
-    risk_free_annual: float = 0.03     # fallback risk-free rate if FRED/T-bill pull unavailable
+    risk_free_annual: float = 0.03     # fallback ONLY if the T-bill history can't be downloaded
+    risk_free_ticker: str = "^IRX"     # 13-week US Treasury bill yield (percent, annual)
+
+    # What happens to a holding whose prices stop for good (see Backtester).
+    # Free data doesn't say why a stock stopped trading, so the last quotes decide:
+    #   - fell by more than `delisting_distress_drop` from its high of the last
+    #     `delisting_lookback` trading days -> treated as a failure and written
+    #     down by a further `delisting_distress_return`. -30% is the average
+    #     delisting return for performance-related delistings in Shumway (1997).
+    #   - otherwise -> treated as a takeover, cashed out at the last price.
+    delisting_distress_drop: float = 0.50
+    delisting_lookback: int = 63
+    delisting_distress_return: float = -0.30
+    max_stale_days: int = 5            # prices ending this close to the end of the data = a lag, not a delisting
 
     momentum_lookback: int = 252
     momentum_skip: int = 21
@@ -142,6 +155,12 @@ class Config:
 
 
 CFG = Config()
+
+
+def month_end_values(s: pd.Series) -> pd.Series:
+    """Last value of each calendar month, kept on its actual (trading-day) date."""
+    s = s.dropna()
+    return s[~s.index.to_period("M").duplicated(keep="last")]
 
 
 # %% CELL 3 — Data Pipeline (Prices + Fundamentals)
@@ -248,6 +267,29 @@ class DataPipeline:
         data = self.get_market_data(tickers)
         return (data["prices"], data["volume"]) if with_volume else data["prices"]
 
+    def get_risk_free(self) -> Optional[pd.Series]:
+        """
+        Month-end 13-week T-bill yield as a decimal annual rate (0.05 = 5%), or
+        None if it can't be downloaded (metrics then use the fixed fallback).
+        The quoted yield is used as is; converting it to a bond-equivalent yield
+        would add at most ~0.2 points when rates are near 5%.
+        """
+        start = (pd.Timestamp(self.cfg.start_date) - pd.Timedelta(days=45)).strftime("%Y-%m-%d")
+        for _ in range(3):
+            try:
+                raw = yf.download(self.cfg.risk_free_ticker, start=start, end=self.cfg.end_date,
+                                  auto_adjust=False, progress=False, threads=False)
+                close = raw["Close"]
+                if getattr(close, "ndim", 1) > 1:
+                    close = close.iloc[:, 0]
+                close = close.dropna()
+                if len(close):
+                    return month_end_values(close) / 100.0
+            except Exception as e:
+                print(f"  [warn] T-bill download failed: {e}")
+        print(f"  [warn] no T-bill history; using a fixed {self.cfg.risk_free_annual:.1%} risk-free rate")
+        return None
+
     def get_fundamentals(self, tickers: Optional[list] = None,
                          cache_path: Optional[str] = None) -> pd.DataFrame:
         """
@@ -345,9 +387,14 @@ class UniverseSelector:
 
     def __init__(self, cfg: Config, prices: pd.DataFrame,
                  volume: Optional[pd.DataFrame] = None,
-                 membership: Optional[pd.Series] = None):
+                 membership: Optional[pd.Series] = None,
+                 quoted: Optional[pd.DataFrame] = None):
+        """`quoted`: True where a stock really had a price that day. `prices` may be
+        forward-filled over short gaps, which would otherwise let a stock that
+        stopped trading a few days ago still look buyable."""
         self.cfg = cfg
         self.prices = prices
+        self.quoted = prices.notna() if quoted is None else quoted
         self.membership = membership
         need = cfg.momentum_lookback + cfg.momentum_skip
         self._coverage = prices.notna().rolling(need, min_periods=1).mean()
@@ -365,7 +412,7 @@ class UniverseSelector:
     def eligible(self, date: pd.Timestamp) -> list:
         if date in self._cache:
             return self._cache[date]
-        has_price = self.prices.loc[date].notna()
+        has_price = self.quoted.loc[date]
         has_history = self._coverage.loc[date] >= self.cfg.min_history_coverage
         usable = has_price & has_history
 
@@ -405,6 +452,7 @@ class EdgarFundamentals:
 
     TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
     FACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json"
+    PROFILE_URL = "https://data.sec.gov/submissions/CIK{cik:010d}.json"
     TAGS = {
         "net_income": [("us-gaap", "NetIncomeLoss"), ("us-gaap", "ProfitLoss"),
                        ("us-gaap", "NetIncomeLossAvailableToCommonStockholdersBasic")],
@@ -494,7 +542,7 @@ class EdgarFundamentals:
             out[item] = df.sort_values(["filed", "end"]).reset_index(drop=True)
         return out
 
-    def load(self, tickers: list):
+    def _cik_by_ticker(self) -> dict:
         import json
         mapping_path = os.path.join(self.cfg.edgar_cache_dir, "company_tickers.json")
         if os.path.exists(mapping_path):
@@ -502,7 +550,29 @@ class EdgarFundamentals:
         else:
             mapping = self._get_json(self.TICKERS_URL)
             json.dump(mapping, open(mapping_path, "w"))
-        cik_by_ticker = {v["ticker"].upper(): int(v["cik_str"]) for v in mapping.values()}
+        return {v["ticker"].upper(): int(v["cik_str"]) for v in mapping.values()}
+
+    def sic_codes(self, tickers: list) -> dict:
+        """{ticker: SIC industry code} from each company's SEC profile. Tickers the
+        SEC no longer lists (mostly delisted) are left out."""
+        import json
+        ciks, out = self._cik_by_ticker(), {}
+        path = os.path.join(self.cfg.edgar_cache_dir, "sic_codes.json")
+        known = json.load(open(path)) if os.path.exists(path) else {}
+        for t in tickers:
+            cik = ciks.get(t.upper())
+            if cik is None:
+                continue
+            if t not in known:
+                known[t] = (self._get_json(self.PROFILE_URL.format(cik=cik)) or {}).get("sic") or None
+            if known[t]:
+                out[t] = int(known[t])
+        json.dump(known, open(path, "w"))
+        return out
+
+    def load(self, tickers: list):
+        import json
+        cik_by_ticker = self._cik_by_ticker()
 
         todo = [t for t in tickers if t not in self._facts]
         print(f"Loading point-in-time fundamentals from SEC EDGAR for {len(todo)} tickers ...")
@@ -750,8 +820,7 @@ class PortfolioConstructor:
 # -----------------------------------------------------------------------------
 class Backtester:
     """
-    Simulates monthly rebalancing for a given weighting strategy, applying
-    transaction costs proportional to one-way turnover.
+    Simulates monthly rebalancing for a given weighting strategy.
 
     Timing (no look-ahead):
       - Weights are decided at the CLOSE of a rebalance date, using data up to
@@ -760,18 +829,46 @@ class Backtester:
       - The initial portfolio is formed at the close of the last trading day
         before start_date, so every strategy is invested from day one (the
         price history before start_date is only used for factor lookbacks).
+        Equity curves start at $1 on that formation date.
+
+    Between rebalances the portfolio is simply held: each position is tracked in
+    dollars, so weights drift with prices. At a rebalance, turnover is measured
+    from the drifted weights to the new targets and charged at
+    `transaction_cost_bps`. Turnover is one-way, counting cash as a position:
+    selling 10% of the portfolio to buy 10% of something else is 10%, and the
+    initial purchase out of cash is 100%.
+
+    Missing prices are never read as "0% return and move on":
+      - A gap that ends (the stock trades again later): held at its last price,
+        and the whole move is booked on the day the price returns.
+      - Prices that end for good: the position is closed on the first missing
+        day — at the last price if it looks like a takeover, or with a further
+        write-down if it looks like a failure (see Config.delisting_*). The
+        proceeds sit in cash, earning nothing, until the next rebalance.
+        Whether prices ever come back is only used for this bookkeeping, never
+        to decide what to buy.
     """
 
     def __init__(self, cfg: Config, prices: pd.DataFrame):
         self.cfg = cfg
         self.prices = prices
-        self.daily_returns = prices.pct_change(fill_method=None)
-        start = pd.Timestamp(cfg.start_date)
-        self.sim_index = self.daily_returns.index[self.daily_returns.index >= start]
+        idx = prices.index
+        self.sim_index = idx[idx >= pd.Timestamp(cfg.start_date)]
         if len(self.sim_index) == 0:
             raise ValueError("No price data on or after start_date.")
-        before = prices.index[prices.index < self.sim_index[0]]
-        self.formation_date = before[-1] if len(before) else self.sim_index[0]
+        before = idx[idx < self.sim_index[0]]
+        if len(before):
+            self.formation_date = before[-1]
+        else:   # nothing earlier: buy at the first close, start earning the day after
+            self.formation_date, self.sim_index = self.sim_index[0], self.sim_index[1:]
+        self.curve_index = self.sim_index.insert(0, self.formation_date)
+
+        self._px = prices.to_numpy(dtype=float)
+        self._col = {t: i for i, t in enumerate(prices.columns)}
+        has = np.isfinite(self._px)
+        n = len(idx)
+        self._last_quote = np.where(has.any(axis=0), n - 1 - has[::-1].argmax(axis=0), -1)
+        self._ends_early = self._last_quote < n - 1 - cfg.max_stale_days
 
     def rebalance_dates(self) -> pd.DatetimeIndex:
         idx = self.sim_index
@@ -780,82 +877,166 @@ class Backtester:
 
     @staticmethod
     def _turnover(new: pd.Series, old: pd.Series) -> float:
+        """One-way turnover between two sets of weights; whatever a set doesn't
+        invest is cash, and moving in or out of cash counts."""
         names = new.index.union(old.index)
-        return float((new.reindex(names, fill_value=0) - old.reindex(names, fill_value=0)).abs().sum() / 2.0)
+        moved = (new.reindex(names, fill_value=0) - old.reindex(names, fill_value=0)).abs().sum()
+        return float((moved + abs(new.sum() - old.sum())) / 2.0)
 
-    def _safe_weights(self, weight_func, date, current: pd.Series, name: str) -> pd.Series:
+    def _target_weights(self, weight_func, date, name: str) -> Optional[pd.Series]:
+        """Clean long-only targets for `date`, or None to leave the portfolio alone.
+        Weights summing to less than 1 leave the rest in cash."""
         try:
-            w = weight_func(date)
-            w = w[w.index.isin(self.prices.columns)].astype(float)
+            w = weight_func(date).astype(float)
             w = w[w > 0]
+            invested = min(w.sum(), 1.0)
+            row = self.prices.index.get_loc(date)
+            quoted = [t in self._col and np.isfinite(self._px[row, self._col[t]]) for t in w.index]
+            w = w[quoted]   # can't trade a stock with no price today
             if w.sum() <= 0:
                 raise ValueError("no positive weights")
-            return w / w.sum()
+            return w / w.sum() * invested
         except Exception as e:
-            print(f"  [warn] {name}: weight_func failed on {date.date()}: {e} — keeping prior weights")
-            return current
+            print(f"  [warn] {name}: weight_func failed on {date.date()}: {e} — no trades this month")
+            return None
 
-    def run(self, weight_func, name: str) -> dict:
+    def _delisting_return(self, col: int) -> tuple:
+        """(treatment, final return) for a stock whose prices have ended for good."""
+        end = self._last_quote[col] + 1
+        recent = self._px[max(0, end - self.cfg.delisting_lookback):end, col]
+        drop = recent[-1] / np.nanmax(recent) - 1
+        if drop < -self.cfg.delisting_distress_drop:
+            return "written down as a failure", self.cfg.delisting_distress_return
+        return "cashed out as a takeover", 0.0
+
+    def run(self, weight_func, name: str, track_pnl: bool = False) -> dict:
         """
         weight_func(as_of_date) -> pd.Series of weights (tickers -> weight)
-        Runs the full historical simulation and returns equity curve, weight
-        history, and turnover history.
+        Runs the full historical simulation and returns the equity curve, the
+        target weights and turnover at each rebalance, and the delisting log.
+        track_pnl=True also returns each day's dollar gain per stock and the
+        trading costs, which add up exactly to the change in the equity curve.
         """
         rebal = set(self.rebalance_dates())
-        weight_history, turnover_history = {}, {}
-        current = pd.Series(dtype=float)
-        portfolio_value = 1.0
+        weight_history, turnover_history, costs, pnl, delistings = {}, {}, {}, {}, []
+        cols = np.array([], dtype=int)    # columns held
+        dollars = last_px = np.array([])  # position values, and the last price each was marked at
+        cash = 1.0
 
         def rebalance(date):
-            nonlocal current, portfolio_value
-            new = self._safe_weights(weight_func, date, current, name)
-            turnover = self._turnover(new, current)
-            portfolio_value *= 1 - turnover * (self.cfg.transaction_cost_bps / 10000.0)
-            current = new
-            weight_history[date] = new
-            turnover_history[date] = turnover
+            nonlocal cols, dollars, last_px, cash
+            value = dollars.sum() + cash
+            drifted = pd.Series(dollars / value, index=self.prices.columns[cols])
+            target = self._target_weights(weight_func, date, name)
+            if target is None:
+                weight_history[date], turnover_history[date] = drifted, 0.0
+                return
+            turnover = self._turnover(target, drifted)
+            costs[date] = value * turnover * self.cfg.transaction_cost_bps / 10000.0
+            value -= costs[date]
+            cols = np.array([self._col[t] for t in target.index])
+            dollars = target.to_numpy() * value
+            cash = value - dollars.sum()
+            last_px = self._px[self.prices.index.get_loc(date), cols]
+            weight_history[date], turnover_history[date] = target, turnover
 
         rebalance(self.formation_date)
-        values = []
-        for date in self.sim_index:
-            if len(current):
-                day_ret = self.daily_returns.loc[date, current.index].fillna(0.0)
-                portfolio_value *= 1 + float((day_ret * current).sum())
-            values.append(portfolio_value)
+        values = [1.0]
+        first_row = self.prices.index.get_loc(self.sim_index[0]) if len(self.sim_index) else 0
+        for row, date in enumerate(self.sim_index, start=first_row):
+            today = self._px[row, cols]
+            has_quote = np.isfinite(today)
+            before = dollars
+            dollars = dollars * np.where(has_quote, today / last_px, 1.0)
+            last_px = np.where(has_quote, today, last_px)
+
+            gone = self._ends_early[cols] & (row > self._last_quote[cols])
+            if gone.any():
+                for i in np.flatnonzero(gone):
+                    treatment, final = self._delisting_return(cols[i])
+                    delistings.append({
+                        "ticker": str(self.prices.columns[cols[i]]), "date": str(date.date()),
+                        "weight": float(dollars[i] / (dollars.sum() + cash)),
+                        "treatment": treatment, "return": final})
+                    dollars[i] *= 1 + final
+                    cash += dollars[i]
+            if track_pnl:
+                pnl[date] = pd.Series(dollars - before, index=self.prices.columns[cols])
+            if gone.any():
+                cols, dollars, last_px = cols[~gone], dollars[~gone], last_px[~gone]
+
+            values.append(dollars.sum() + cash)
             if date in rebal:
                 rebalance(date)   # decided at today's close, earns from tomorrow
 
-        return {
+        out = {
             "name": name,
-            "equity_curve": pd.Series(values, index=self.sim_index),
+            "equity_curve": pd.Series(values, index=self.curve_index),
             "weight_history": weight_history,
             "turnover_history": pd.Series(turnover_history),
+            "delistings": delistings,
         }
+        if track_pnl:
+            out["pnl"], out["costs"] = pnl, pd.Series(costs)
+        return out
+
+
+def buy_and_hold(prices: pd.Series, index: pd.DatetimeIndex) -> pd.Series:
+    """Growth of $1 invested at the close of index[0], valued on each date in `index`."""
+    p = prices.dropna()
+    p = p.reindex(p.index.union(index)).ffill().reindex(index)
+    return p / p.iloc[0]
+
+
+def average_turnover(turnover_history: pd.Series) -> float:
+    """Mean monthly turnover, leaving out the initial purchase (not a rebalance)."""
+    return float(turnover_history.sort_index().iloc[1:].mean())
 
 
 # %% CELL 8 — Performance Analytics
 # -----------------------------------------------------------------------------
 class PerformanceAnalytics:
-    """Computes standard risk/return metrics from an equity curve."""
+    """
+    Computes standard risk/return metrics from an equity curve.
 
-    def __init__(self, cfg: Config):
+    risk_free: month-end annual T-bill yields (decimal). Each day is charged the
+    yield known at the end of the PREVIOUS month, divided by 252. Without it,
+    every day uses the fixed Config.risk_free_annual.
+    """
+
+    def __init__(self, cfg: Config, risk_free: Optional[pd.Series] = None):
         self.cfg = cfg
+        self.risk_free = risk_free.sort_index() if risk_free is not None and len(risk_free) else None
+
+    def daily_risk_free(self, dates: pd.DatetimeIndex) -> pd.Series:
+        if self.risk_free is None:
+            return pd.Series(self.cfg.risk_free_annual / 252.0, index=dates)
+        # last month-end strictly before each month; the first rate covers anything earlier
+        months = self.risk_free.index.to_period("M")
+        i = np.maximum(months.searchsorted(dates.to_period("M"), side="left") - 1, 0)
+        return pd.Series(self.risk_free.to_numpy()[i] / 252.0, index=dates)
 
     def compute_metrics(self, equity_curve: pd.Series, benchmark_curve: Optional[pd.Series] = None) -> dict:
+        """
+        Sharpe  = mean(excess) / standard deviation(excess) x sqrt(252)
+        Sortino = mean(excess) / downside deviation x sqrt(252), where downside
+                  deviation = sqrt(mean(min(excess, 0)^2)) over ALL days.
+        `excess` is the daily return minus that day's T-bill return.
+        """
         rets = equity_curve.pct_change().dropna()
-        n_years = len(rets) / 252.0
-        rf_daily = self.cfg.risk_free_annual / 252.0
+        excess = rets - self.daily_risk_free(rets.index)
+        # Calendar time, so yearly returns agree with those on the Manager X-Ray tab.
+        n_years = (equity_curve.index[-1] - equity_curve.index[0]).days / 365.25
 
-        cagr = equity_curve.iloc[-1] ** (1 / n_years) - 1 if n_years > 0 else np.nan
+        cagr = ((equity_curve.iloc[-1] / equity_curve.iloc[0]) ** (1 / n_years) - 1
+                if n_years > 0 else np.nan)
         ann_vol = rets.std() * np.sqrt(252)
-        sharpe = (rets.mean() - rf_daily) / rets.std() * np.sqrt(252) if rets.std() > 0 else np.nan
+        sharpe = excess.mean() / excess.std() * np.sqrt(252) if excess.std() > 0 else np.nan
 
-        downside = rets[rets < 0]
-        sortino = ((rets.mean() - rf_daily) / downside.std() * np.sqrt(252)
-                   if len(downside) and downside.std() > 0 else np.nan)
+        downside = np.sqrt((excess.clip(upper=0) ** 2).mean())
+        sortino = excess.mean() / downside * np.sqrt(252) if downside > 0 else np.nan
 
-        running_max = equity_curve.cummax()
-        drawdown = equity_curve / running_max - 1
+        drawdown = self.drawdown_series(equity_curve)
         max_dd = drawdown.min()
         calmar = cagr / abs(max_dd) if max_dd != 0 else np.nan
 
@@ -865,6 +1046,7 @@ class PerformanceAnalytics:
             "Sharpe": sharpe,
             "Sortino": sortino,
             "Max Drawdown": max_dd,
+            "Drop From Peak": drawdown.iloc[-1],
             "Calmar": calmar,
         }
 
@@ -881,10 +1063,8 @@ class PerformanceAnalytics:
 
     def rolling_sharpe(self, equity_curve: pd.Series, window: int = 126) -> pd.Series:
         rets = equity_curve.pct_change().dropna()
-        rf_daily = self.cfg.risk_free_annual / 252.0
-        roll_mean = rets.rolling(window).mean() - rf_daily
-        roll_std = rets.rolling(window).std()
-        return (roll_mean / roll_std) * np.sqrt(252)
+        excess = rets - self.daily_risk_free(rets.index)
+        return excess.rolling(window).mean() / excess.rolling(window).std() * np.sqrt(252)
 
     def drawdown_series(self, equity_curve: pd.Series) -> pd.Series:
         return equity_curve / equity_curve.cummax() - 1
@@ -911,18 +1091,22 @@ def run_pipeline(cfg: Config):
         market = pipeline.get_market_data(candidates + [bench])
         raw_prices = market["prices"]
         benchmark_prices = raw_prices[bench].dropna()
-        # Short gaps only — never fill across a delisting.
-        universe_prices = raw_prices.drop(columns=[bench]).ffill(limit=5)
+        # Two views of the same prices. The factor scores tolerate short gaps, so
+        # they see a panel filled over at most 5 days. The backtester gets the
+        # unfilled quotes, so it can tell a quiet day from a stock that is gone.
+        quotes = raw_prices.drop(columns=[bench])
+        universe_prices = quotes.ffill(limit=5)
         volume = market["volume"].drop(columns=[bench]).reindex_like(universe_prices)
-        selector = UniverseSelector(cfg, universe_prices, volume, membership)
+        selector = UniverseSelector(cfg, universe_prices, volume, membership, quotes.notna())
     else:
         market = pipeline.get_market_data()
         raw_prices = market["prices"]
         benchmark_prices = raw_prices[bench].dropna()
-        universe_prices = cleaner.clean_prices(raw_prices.drop(columns=[bench]))
+        universe_prices = quotes = cleaner.clean_prices(raw_prices.drop(columns=[bench]))
         selector = UniverseSelector(cfg, universe_prices)
 
-    bt = Backtester(cfg, universe_prices)
+    bt = Backtester(cfg, quotes)
+    risk_free = pipeline.get_risk_free()
     decision_dates = [bt.formation_date] + list(bt.rebalance_dates())
     ever_eligible = sorted(set().union(*(selector.eligible(d) for d in decision_dates)))
     print(f"{len(ever_eligible)} distinct stocks are investable at some rebalance.")
@@ -963,7 +1147,8 @@ def run_pipeline(cfg: Config):
 
     # --- Momentum ---
     results["Momentum"] = bt.run(
-        lambda d: constructor.factor_weighted(factors.momentum_score(px(d), d)), "Momentum")
+        lambda d: constructor.factor_weighted(factors.momentum_score(px(d), d)), "Momentum",
+        track_pnl=True)
 
     # --- Low Volatility ---
     results["Min Volatility"] = bt.run(
@@ -995,10 +1180,10 @@ def run_pipeline(cfg: Config):
 
     results["Minimum Variance (Optimized)"] = bt.run(min_var_weights, "Minimum Variance (Optimized)")
 
-    # --- Benchmark equity curve (buy & hold SPY), same simulation window ---
-    bench_rets = benchmark_prices.pct_change().reindex(bt.sim_index).fillna(0.0)
-    bench_curve = (1 + bench_rets).cumprod()
-    bench_curve.iloc[0] = 1.0
+    # --- Benchmark equity curve (buy & hold SPY) ---
+    # Bought at the same close as every strategy, so all curves start at $1 on the
+    # formation date and share the same first day of returns.
+    bench_curve = buy_and_hold(benchmark_prices, bt.curve_index)
 
     universe_log = [[str(d.date()), *selector.coverage_log[d]]
                     for d in sorted(selector.coverage_log)]
@@ -1019,6 +1204,9 @@ def run_pipeline(cfg: Config):
         "fundamentals_log": fundamentals_log,
         "latest_fundamentals": latest_fundamentals,
         "latest_decision_date": last_decision,
+        "risk_free": risk_free,
+        "backtester": bt,
+        "sic_codes": edgar.sic_codes if edgar else (lambda tickers: {}),
     }
 
 
@@ -1084,8 +1272,7 @@ class FamaFrenchAnalytics:
             raise ImportError(
                 "statsmodels is required: `pip install statsmodels`"
             )
-        monthly_curve = equity_curve.resample("M").last()
-        monthly_rets = monthly_curve.pct_change().dropna()
+        monthly_rets = month_end_values(equity_curve).pct_change().dropna()
         monthly_rets.index = monthly_rets.index.to_period("M").to_timestamp(how="end")
 
         aligned = factors.join(monthly_rets.rename("strategy"), how="inner").dropna()
@@ -1121,7 +1308,51 @@ class FamaFrenchAnalytics:
         return pd.DataFrame(rows).set_index("Strategy")
 
 
-def generate_investment_memo(report_df: pd.DataFrame) -> str:
+BENCHMARK_ROW = "SPY (Benchmark)"
+SIGNIFICANCE_T = 2.0   # |t| at or above this is called statistically significant
+
+
+def significant_alphas(ff_df: Optional[pd.DataFrame]) -> Optional[list]:
+    """Strategies with a significantly POSITIVE alpha; None if alpha wasn't measured."""
+    if ff_df is None or ff_df.empty or "Alpha t-stat" not in ff_df:
+        return None
+    return list(ff_df.index[ff_df["Alpha t-stat"] >= SIGNIFICANCE_T])
+
+
+def build_takeaway(report_df: pd.DataFrame, ff_df: Optional[pd.DataFrame], start_date: str) -> str:
+    """One plain sentence with the main finding, written from the numbers.
+    Both tables are indexed by strategy name; report_df also has the SPY row."""
+    spy = report_df.loc[BENCHMARK_ROW, "CAGR"]
+    strategies = report_df.drop(index=BENCHMARK_ROW)
+    best = strategies["CAGR"].idxmax()
+    cagr, worst, now = strategies.loc[best, ["CAGR", "Max Drawdown", "Drop From Peak"]]
+    year = start_date[:4]
+
+    if cagr > spy:
+        text = f"{best} returned the most since {year} ({cagr:.1%} a year vs. {spy:.1%} for SPY)"
+        joiner = "but"
+    else:
+        text = (f"No strategy beat SPY since {year}: the closest, {best}, returned {cagr:.1%} a year "
+                f"vs. {spy:.1%}")
+        joiner = "and"
+    if now <= -0.10:
+        text += f", {joiner} it is now {-now:.0%} below its peak"
+    else:
+        text += f", {joiner} it fell as much as {-worst:.0%} along the way"
+
+    winners = significant_alphas(ff_df)
+    n = len(strategies)
+    if winners is None:
+        text += "; whether any strategy has a real edge was not tested in this snapshot."
+    elif not winners:
+        text += f", and none of the {n} strategies shows an edge that can be told apart from luck."
+    else:
+        text += (f", and only {len(winners)} of {n} strategies ({', '.join(winners)}) "
+                 f"{'shows' if len(winners) == 1 else 'show'} a statistically significant edge.")
+    return text
+
+
+def generate_investment_memo(report_df: pd.DataFrame, ff_df: Optional[pd.DataFrame] = None) -> str:
     best_sharpe = report_df["Sharpe"].idxmax()
     best_row = report_df.loc[best_sharpe]
 
@@ -1129,8 +1360,8 @@ def generate_investment_memo(report_df: pd.DataFrame) -> str:
         universe_risk = (
             f"- The universe is point-in-time: each month, the {CFG.pit_top_n} most-traded\n"
             "  stocks that were in the S&P 500 on that date. Free price data is missing\n"
-            "  for some former members (mostly acquired or delisted companies), so a\n"
-            "  small amount of survivorship bias remains.")
+            "  for some former members (mostly acquired or delisted companies), and the\n"
+            "  gap is widest in the early years, so some survivorship bias remains.")
         universe_next = ("- Fill price gaps for delisted members (e.g. CRSP / Norgate) to remove\n"
                          "  the remaining survivorship bias.")
     else:
@@ -1152,6 +1383,9 @@ def generate_investment_memo(report_df: pd.DataFrame) -> str:
             "  which introduces look-ahead bias versus a production-grade backtest.")
         fundamentals_next = "- Point-in-time fundamentals (FMP / SEC EDGAR) to remove look-ahead bias."
 
+    import textwrap
+    takeaway = textwrap.fill(build_takeaway(report_df, ff_df, CFG.start_date), 88)
+
     memo = f"""
 INVESTMENT MEMO — SMART BETA ETF RESEARCH SUMMARY
 ==================================================
@@ -1165,9 +1399,11 @@ portfolio, benchmarked against SPY over {CFG.start_date} to {CFG.end_date}.
 
 Headline Result
 ---------------
-The best risk-adjusted performer by Sharpe ratio was "{best_sharpe}"
-(Sharpe: {best_row['Sharpe']:.2f}, CAGR: {best_row['CAGR']:.2%},
-Max Drawdown: {best_row['Max Drawdown']:.2%}).
+{takeaway}
+
+The highest Sharpe ratio belongs to {best_sharpe} ({best_row['Sharpe']:.2f}): {best_row['CAGR']:.1%} a year, with a
+worst drop of {best_row['Max Drawdown']:.1%} and a current drop from peak of {best_row['Drop From Peak']:.1%}.
+With seven strategies tested, the best one is partly the luckiest one.
 
 Risks & Limitations
 --------------------
@@ -1227,8 +1463,9 @@ quietly bakes hindsight into every backtest. The Performance tab shows both vers
 side so you can see how much that bias inflated the results.
 
 **Remaining limitation:** free price data isn't available for some former index members —
-mostly companies that were acquired or delisted. Those can't be selected, so a small amount of
-survivorship bias remains."""
+mostly companies that were acquired or delisted, and mostly in the early years. Those can't be
+selected, so some survivorship bias remains. Yahoo also tends to delete a company's whole history
+once it is gone, so past results can shift a little from one refresh to the next."""
         n_equal = CFG.pit_top_n
     else:
         universe_section = f"""## Why These Specific Stocks?
@@ -1305,18 +1542,26 @@ group's average is this stock on this measure" — before stocks are ranked or b
 
 Each strategy is simulated month by month: at the close of the last trading day of each month,
 the portfolio is recalculated using only data available up to that point, and the new weights
-start earning returns the next trading day. They're held until the next rebalance.
-A small trading cost ({CFG.transaction_cost_bps} basis points per trade) is subtracted each
-time the portfolio changes, so the results reflect realistic friction rather than a
-frictionless, idealized world.
+start earning returns the next trading day. Between rebalances nothing is traded, so the
+weights **drift**: a stock that doubles becomes a bigger share of the portfolio. At the next
+month-end the strategy trades from those drifted weights back to its new targets, and pays
+{CFG.transaction_cost_bps:g} basis points ({CFG.transaction_cost_bps / 100:g}%) on the share of the portfolio replaced.
+That cost is a simplification: it ignores market impact and taxes.
+
+**When a holding stops trading:** free price data simply ends, without saying why. If the stock
+had already fallen more than {CFG.delisting_distress_drop:.0%} from its high of the last three months, it is treated as a
+failure and written down a further {-CFG.delisting_distress_return:.0%}. Otherwise it is treated as a takeover and cashed
+out at the last price. The money then sits in cash until the next month-end.
 
 ## What the Numbers Mean
 
 - **CAGR** — the average annual growth rate, smoothed over the whole period.
 - **Volatility** — how much the portfolio's value swings up and down; higher means bumpier.
-- **Sharpe Ratio** — return earned per unit of risk taken; higher is generally better.
-- **Sortino Ratio** — like Sharpe, but only penalizes downside swings, not upside ones.
+- **Sharpe Ratio** — return above the T-bill rate, per unit of risk taken; higher is generally
+  better. The T-bill rate changes month by month, as it did in reality.
+- **Sortino Ratio** — like Sharpe, but risk only counts days that fell short of the T-bill rate.
 - **Max Drawdown** — the worst peak-to-trough loss the portfolio experienced.
+- **Drop From Peak** — how far below its highest value the portfolio is right now.
 - **Calmar Ratio** — annual return divided by the worst drawdown; a "return per unit of pain"
   measure.
 - **Information Ratio** — how consistently a strategy beat SPY, adjusted for how much it
@@ -1351,13 +1596,13 @@ def main():
 
     # %% CELL 10 — Performance Report Table
     # -----------------------------------------------------------------------------
-    analytics = PerformanceAnalytics(CFG)
+    analytics = PerformanceAnalytics(CFG, pipeline_output["risk_free"])
     report_rows = []
 
     for name, res in pipeline_output["results"].items():
         m = analytics.compute_metrics(res["equity_curve"], pipeline_output["benchmark_curve"])
         m["Strategy"] = name
-        m["Avg Turnover"] = res["turnover_history"].mean()
+        m["Avg Turnover"] = average_turnover(res["turnover_history"])
         report_rows.append(m)
 
     bench_metrics = analytics.compute_metrics(pipeline_output["benchmark_curve"])
@@ -1367,7 +1612,7 @@ def main():
 
     report_df = pd.DataFrame(report_rows).set_index("Strategy")
     report_df = report_df[["CAGR", "Ann. Volatility", "Sharpe", "Sortino",
-                            "Max Drawdown", "Calmar", "Information Ratio", "Avg Turnover"]]
+                            "Max Drawdown", "Drop From Peak", "Calmar", "Information Ratio", "Avg Turnover"]]
 
     print("\n===== RISK / PERFORMANCE DASHBOARD =====\n")
     print(report_df.round(4))
@@ -1465,7 +1710,7 @@ def main():
 
     # %% CELL 16 — Investment Memo (Auto-Populated Template)
     # -----------------------------------------------------------------------------
-    memo_text = generate_investment_memo(report_df)
+    memo_text = generate_investment_memo(report_df, ff_df)
     print(memo_text)
 
     with open("/tmp/investment_memo.txt", "w") as f:

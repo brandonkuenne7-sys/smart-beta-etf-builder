@@ -8,3 +8,5 @@ venv/
 *.tmp
 pipeline_cache.pkl
 .DS_Store
+demo_cache.json
+.pytest_cache/
