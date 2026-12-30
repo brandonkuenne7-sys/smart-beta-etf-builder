@@ -87,7 +87,7 @@ be paused, inspected, or re-run from any stage without recomputing earlier steps
 | Adjusted prices, volume | **Yahoo Finance** via `yfinance` | Free, no API key, used for the reference implementation |
 | Fundamentals (P/E, P/B, ROE, D/E) | `yfinance` `.info` (best-effort) | Free tier is adequate for a prototype; swap in **Financial Modeling Prep** or **Alpha Vantage** for production-grade point-in-time fundamentals |
 | Factor benchmarks | **Kenneth French Data Library** | Optional — used to validate constructed factors against academic Fama-French factors |
-| Risk-free rate | **FRED** (`^IRX` via yfinance, or `fredapi`) | Used in Sharpe/Sortino calculations |
+| Risk-free rate | 13-week T-bill yield (`^IRX` via `yfinance`) | Used in Sharpe/Sortino, one rate per month |
 | SEC filings (stretch) | **SEC EDGAR** | For point-in-time fundamentals / bias removal |
 
 > **Production note:** `yfinance` fundamentals are current-snapshot only (not point-in-time),
@@ -344,8 +344,26 @@ are used: the latest annual net income and revenue, the latest reported equity, 
 share count. Market cap is the split-adjusted close × reported shares × any later splits. SEC
 requires a contact email in requests, supplied via the `SEC_CONTACT_EMAIL` secret.
 
-**Known remaining biases:** free price data is missing for some delisted/acquired members, and
-fundamentals use annual (not trailing-twelve-month) figures.
+**Known remaining biases:** free price data is missing for some delisted/acquired members (about a
+quarter of the index in 2015, under 2% in 2026), and fundamentals use annual (not
+trailing-twelve-month) figures.
+
+## 21. Backtest Mechanics and Tests
+
+- **Weights drift** between month-ends; turnover is charged from the drifted weights to the new targets.
+- **Missing prices** are never treated as a 0% return. Gaps are booked when the price returns; stocks
+  that stop trading are cashed out (takeover) or written down 30% (failure), and each case is logged.
+- **SPY and every strategy** start at $1 on the same close.
+- **Sharpe and Sortino** use the T-bill yield of the time, not a fixed rate.
+
+What changed and why is in [CHANGELOG.md](CHANGELOG.md).
+
+```bash
+pip install -r requirements-refresh.txt pytest
+python -m pytest tests                       # small examples you can check by hand
+python tests/made_up_data.py demo_cache.json # the full refresh, offline, on made-up data
+PIPELINE_CACHE_PATH=demo_cache.json python dash_app.py
+```
 
 ---
 

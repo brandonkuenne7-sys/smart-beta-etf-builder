@@ -29,7 +29,7 @@ from dash import Dash, dcc, html, dash_table, Input, Output
 from dash.dash_table.Format import Format, Scheme
 
 from smart_beta_etf_builder import (
-    CFG, run_pipeline, PerformanceAnalytics, FamaFrenchAnalytics,
+    CFG, run_pipeline, PerformanceAnalytics, FamaFrenchAnalytics, average_turnover,
     generate_investment_memo, generate_education_content,
 )
 
@@ -45,7 +45,8 @@ from smart_beta_etf_builder import (
 # on which numpy/pandas version is installed — plain numbers/strings load
 # identically everywhere, unlike a pickled DataFrame.
 # -----------------------------------------------------------------------------
-CACHE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pipeline_cache.json")
+CACHE_PATH = (os.environ.get("PIPELINE_CACHE_PATH")   # preview another cache file
+              or os.path.join(os.path.dirname(os.path.abspath(__file__)), "pipeline_cache.json"))
 
 
 def _pairs_to_series(pairs):
@@ -90,6 +91,9 @@ if os.path.exists(CACHE_PATH):
     COMPARISON_LABEL = _comparison.get("label", "Hindsight universe")
     COMPARISON_CURVES = {name: _pairs_to_series(r["equity_curve"])
                          for name, r in (_comparison.get("results") or {}).items()}
+    # Older caches have no T-bill history; metrics then use the fixed fallback rate.
+    _rf = _cache.get("risk_free")
+    RISK_FREE = _pairs_to_series(_rf["monthly"]) if _rf else None
 else:
     print("No pipeline_cache.json found — running pipeline live (needs internet access).")
     PIPELINE = run_pipeline(CFG)
@@ -103,8 +107,9 @@ else:
     UNIVERSE_INFO = {"mode": CFG.universe_mode, "top_n": CFG.pit_top_n,
                      "log": PIPELINE.get("universe_log", [])}
     COMPARISON_LABEL, COMPARISON_CURVES = "Hindsight universe", {}
+    RISK_FREE = PIPELINE["risk_free"]
 
-ANALYTICS = PerformanceAnalytics(CFG)
+ANALYTICS = PerformanceAnalytics(CFG, RISK_FREE)
 STRATEGY_NAMES = list(PIPELINE["results"].keys())
 BENCH_CURVE = PIPELINE["benchmark_curve"]
 
@@ -113,7 +118,7 @@ _rows = []
 for name, res in PIPELINE["results"].items():
     m = ANALYTICS.compute_metrics(res["equity_curve"], BENCH_CURVE)
     m["Strategy"] = name
-    m["Avg Turnover"] = res["turnover_history"].mean()
+    m["Avg Turnover"] = average_turnover(res["turnover_history"])
     _rows.append(m)
 bench_m = ANALYTICS.compute_metrics(BENCH_CURVE)
 bench_m["Strategy"] = "SPY (Benchmark)"
@@ -137,12 +142,12 @@ METRIC_DEFINITIONS = {
     "Strategy": "The name of the portfolio construction rule being tested.",
     "CAGR": "Compound Annual Growth Rate — the average yearly growth rate, smoothed over the full backtest period.",
     "Ann. Volatility": "Annualized Volatility — how much the portfolio's value swings up and down over a year; higher means bumpier.",
-    "Sharpe": "Sharpe Ratio — return earned per unit of total risk taken; higher is generally better.",
-    "Sortino": "Sortino Ratio — like Sharpe, but only penalizes downside swings, not upside ones.",
+    "Sharpe": "Sharpe Ratio — return above the T-bill rate per unit of total risk taken; higher is generally better.",
+    "Sortino": "Sortino Ratio — like Sharpe, but risk only counts days that fell short of the T-bill rate.",
     "Max Drawdown": "The worst peak-to-trough loss the portfolio experienced at any point in the backtest.",
     "Calmar": "Calmar Ratio — annual return divided by the worst drawdown; a 'return per unit of pain' measure.",
     "Information Ratio": "How consistently a strategy beat SPY, adjusted for how much it deviated from SPY to do so.",
-    "Avg Turnover": "The average share of the portfolio replaced at each monthly rebalance; higher turnover means more trading costs.",
+    "Avg Turnover": "The average share of the portfolio replaced at each monthly rebalance (not counting the initial purchase); higher turnover means more trading costs.",
     "Annualized Alpha": "The yearly return that can't be explained by market movement or known factors — the strategy's 'extra credit.'",
     "Alpha t-stat": "A statistical confidence score for Alpha; roughly, values above ~2 or below ~-2 suggest the alpha isn't just noise.",
     "R-squared": "How much of the strategy's return is explained by the factors in this regression, from 0 (none) to 1 (all of it).",

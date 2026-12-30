@@ -1,0 +1,82 @@
+# Changelog
+
+Written for a reader who knows investing but not this code. "Published" means the numbers on the
+live site before this change, built 3 December 2026.
+
+## Unreleased
+
+### Part 1: Backtest corrections
+
+These are fixes to the maths, not new strategies. The stock-picking rules did not change.
+
+**1. The portfolio was being rebalanced every day for free**
+
+- *What was wrong:* the backtest held each stock at the same weight on every day of the month.
+  Holding weights constant means selling a little of what rose and buying a little of what fell
+  every single day, and none of that trading was charged.
+- *Why it matters:* no real fund gets free daily trading. It also hid costs: a portfolio that
+  drifted during the month looked as if it had nothing to correct at month-end.
+- *What changed:* positions are now tracked in dollars and left alone between month-ends, so
+  winners grow and losers shrink. At month-end, turnover is measured from where the portfolio
+  actually ended up to its new targets, and the 0.10% cost is charged on that. Cash now counts as
+  a position, so the initial purchase is 100% turnover (it was counted as 50%). The "Avg Turnover"
+  column leaves that first purchase out, because it isn't a rebalance.
+
+**2. Missing prices were read as "0% return today"**
+
+- *What was wrong:* two different problems were hidden by one shortcut.
+  - *Temporary gaps:* if a stock had no price for more than a week and came back 20% lower, the 20%
+    loss was never counted.
+  - *Permanent ends:* if a stock stopped trading for good, it sat in the portfolio at its last
+    price with no loss and no record that anything had happened. A stock could even be bought up to
+    five days after it stopped trading.
+- *Why it matters:* stocks disappear for two opposite reasons, takeovers and failures. Treating a
+  failure as 0% flatters the result.
+- *What changed:*
+  - A stock that comes back has its whole move booked on the day it returns.
+  - A stock that never comes back is sold on its first missing day. If it had already fallen more
+    than 50% from its three-month high, it is treated as a failure and marked down a further 30%.
+    Otherwise it is treated as a takeover and sold at its last price. The proceeds sit in cash
+    until the next month-end.
+  - A stock needs a real price on the decision date to be bought.
+  - Every such event is saved with its date and treatment, and printed during the data check.
+- *Why this fix:* the proper answer is a database that records why each stock left and what holders
+  received (CRSP). It isn't free. Yahoo only shows that prices stop. Writing everything down would
+  punish ordinary takeovers, and writing nothing down is the flattering error being fixed, so the
+  last quotes are used to tell the two apart. The 30% figure is the average delisting return for
+  performance-related delistings in Shumway (1997), "The Delisting Bias in CRSP Data".
+- *What it can't fix:* the rule can misjudge a case (a takeover agreed after a crash, or a slow
+  failure). And a stock with no free price history at all still can't be picked. That gap is large
+  in the early years: Yahoo had prices for about three quarters of S&P 500 members in 2015, rising
+  to about 98% in 2026. Some survivorship bias remains, and it is concentrated in the early years.
+
+**3. SPY started one day later than the strategies**
+
+- *What was wrong:* every strategy bought at the close of 31 December 2014 and earned the return of
+  2 January 2015. SPY's return for that day was set to zero. Separately, the metrics dropped the
+  strategies' first day as well.
+- *Why it matters:* one day is tiny over 12 years, but a benchmark has to follow the same rules as
+  what it is compared with.
+- *What changed:* every line, SPY included, now starts at $1.00 on 31 December 2014. The data check
+  refuses to publish if they ever start differently. The factor regressions also gain January 2015,
+  which was being dropped.
+
+**4. Sharpe and Sortino**
+
+- *Sharpe:* the formula was right, but it used a fixed 3% risk-free rate for every year. T-bills paid
+  close to 0% in 2020-21 and more than 5% in 2023. A fixed rate makes strategies look worse than
+  they were in the first period and better in the second, which matters most on the Rolling Sharpe
+  chart. It now uses the actual 13-week T-bill yield, set at the end of the previous month. The 3%
+  is only a fallback, and the data check won't publish a build that needed it.
+- *Sortino:* the formula was wrong. It divided by how *spread out* the losing days were, not by how
+  *large* they were. A portfolio that lost exactly 1% on every down day would have shown no downside
+  risk at all. It now uses the standard definition: the typical size of the shortfall below the
+  T-bill rate, across all days.
+- *Direction:* the Sortino fix alone makes every published figure **higher**, by about 0.05 to 0.11
+  (SPY 0.76 to 0.87, Momentum 0.73 to 0.82). It is a correction, not an improvement in the strategies.
+
+**Tests**
+
+`tests/test_backtest.py` checks each of these on two or three made-up stocks, with the arithmetic
+written out so it can be followed with a calculator. `tests/made_up_data.py` runs the whole refresh
+offline on random data. Its output is labelled as made-up and the data check refuses to publish it.

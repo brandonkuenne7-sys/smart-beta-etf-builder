@@ -50,12 +50,14 @@ def _series_to_pairs(s):
     return [[str(idx), float(val)] for idx, val in s.items()]
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description="Rebuild pipeline_cache.json")
     parser.add_argument("--end-date", default=os.environ.get("REFRESH_END_DATE") or _default_end_date(),
                         help="Backtest end date, exclusive (default: first day of the current month)")
     parser.add_argument("--output", default="pipeline_cache.json", help="Where to write the cache")
-    args = parser.parse_args()
+    parser.add_argument("--synthetic", action="store_true",
+                        help="Stamp the cache as made-up data (used by tests/made_up_data.py)")
+    args = parser.parse_args(argv)
 
     # CFG is the shared Config instance, so this also updates the dates the
     # memo / education text reference.
@@ -121,6 +123,12 @@ def main():
                 for t, row in pipeline_output["latest_fundamentals"].to_dict(orient="index").items()
             },
         },
+        # Month-end T-bill yields behind Sharpe / Sortino (null = fixed fallback used).
+        "risk_free": ({"source": f"{CFG.risk_free_ticker} (13-week T-bill, Yahoo Finance)",
+                       "monthly": _series_to_pairs(pipeline_output["risk_free"])}
+                      if pipeline_output["risk_free"] is not None else None),
+        # Holdings whose prices ended while held, and how each was treated.
+        "delistings": {name: res["delistings"] for name, res in pipeline_output["results"].items()},
         "comparison": {
             "label": f"Hindsight universe (fixed {len(CFG.universe)} stocks)",
             "results": {
@@ -129,6 +137,9 @@ def main():
             },
         },
     }
+
+    if args.synthetic:
+        cache["synthetic"] = True
 
     # Write to a temp file first so a crash mid-write never leaves a
     # half-written cache where the dashboard (or the workflow) would pick it up.

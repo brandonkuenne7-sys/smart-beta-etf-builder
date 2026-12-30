@@ -51,6 +51,9 @@ def validate(cache: dict, previous: dict | None) -> list[str]:
     if errors:
         return errors
 
+    if cache.get("synthetic"):
+        errors.append("this cache was built from made-up data and must never be published")
+
     end = _day(cache["end_date"])
 
     names = set(cache["results"])
@@ -77,6 +80,17 @@ def validate(cache: dict, previous: dict | None) -> list[str]:
             errors.append(f"{name}: Sharpe {sharpe:.2f} outside plausible range {SHARPE_RANGE}")
         if not CAGR_RANGE[0] <= cagr <= CAGR_RANGE[1]:
             errors.append(f"{name}: CAGR {cagr:.1%} outside plausible range {CAGR_RANGE}")
+
+    # Every curve, SPY included, must start on the same day at the same value.
+    if "risk_free" in cache:
+        starts = {name: (pairs[0][0][:10], round(pairs[0][1], 10)) for name, pairs in curves.items() if pairs}
+        if len(set(starts.values())) != 1 or next(iter(starts.values()))[1] != 1.0:
+            errors.append(f"curves don't share the same $1 starting point: {starts}")
+        rf = cache["risk_free"]
+        if not rf:
+            errors.append("no T-bill history (Sharpe / Sortino would fall back to a fixed rate)")
+        elif any(not (math.isfinite(v) and -0.02 <= v <= 0.20) for _, v in rf["monthly"]):
+            errors.append("T-bill history contains implausible rates")
 
     for name, res in cache["results"].items():
         wh = res.get("weight_history") or {}
@@ -154,6 +168,12 @@ def main():
         for e in errors:
             print(f"  - {e}")
         sys.exit(1)
+
+    # Not an error, but worth a human look: each of these rests on a rule of thumb.
+    events = {(e["ticker"], e["date"], e["treatment"], e["return"])
+              for log in (cache.get("delistings") or {}).values() for e in log}
+    for ticker, day, treatment, ret in sorted(events, key=lambda e: e[1]):
+        print(f"  [check] {ticker} stopped trading {day} while held: {treatment} ({ret:+.0%})")
 
     last = cache["benchmark_curve"][-1][0][:10]
     print(f"Cache OK: {len(cache['results'])} strategies, data through {last}, "
