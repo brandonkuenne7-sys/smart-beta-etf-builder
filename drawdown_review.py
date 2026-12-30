@@ -151,10 +151,12 @@ def build(cfg, pipeline_output: dict) -> dict:
     held = sorted(set().union(*(w.index for w in targets.values())))
     sectors = {t: industry(sic) for t, sic in pipeline_output["sic_codes"](held).items()}
     sectors = {t: sectors.get(t, UNCLASSIFIED) for t in held}
+    start = targets[max(d for d in targets if d <= peak)]
+    unknown = start[[sectors[t] == UNCLASSIFIED for t in start.index]].sum()
+    if unknown > 0.5:   # a failed SEC lookup, not a finding
+        raise ValueError(f"no industry code for {unknown:.0%} of the portfolio")
 
     gains, cost = contributions(result, peak, low)
-    formed = max(d for d in targets if d <= peak)
-    start = targets[formed]
     days = [d for d in curve.index if peak < d <= low]
     # Average weight over the window, using the target in force on each day.
     in_force = pd.DataFrame({d: targets[max(t for t in targets if t < d)] for d in days}).fillna(0.0)

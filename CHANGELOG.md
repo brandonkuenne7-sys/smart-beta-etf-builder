@@ -41,10 +41,14 @@ These are fixes to the math, not new strategies. The stock-picking rules did not
   - A stock needs a real price on the decision date to be bought.
   - Every such event is saved with its date and treatment, and printed during the data check.
 - *Why this fix:* the proper answer is a database that records why each stock left and what holders
-  received (CRSP). It isn't free. Yahoo only shows that prices stop. Writing everything down would
+  received (CRSP). It isn't free. At best, Yahoo shows that prices stop. Writing everything down would
   punish ordinary takeovers, and writing nothing down is the flattering error being fixed, so the
   last quotes are used to tell the two apart. The 30% figure is the average delisting return for
   performance-related delistings in Shumway (1997), "The Delisting Bias in CRSP Data".
+- *How often it matters:* on the real prices checked below, never. Yahoo doesn't leave a dead stock's
+  prices in place; it deletes the company's whole history. Of 773 stocks that were in the index at some
+  point since late 2013, 156 have no data at all, including Twitter, Celgene and Silicon Valley Bank. So the rule is a
+  safeguard for stocks that disappear between refreshes. The larger problem is the missing companies.
 - *What it can't fix:* the rule can misjudge a case (a takeover agreed after a crash, a slow
   failure, or a ticker symbol later reused by another company). And a stock with no free price history at all still can't be picked. That gap is large
   in the early years: Yahoo had prices for about three quarters of S&P 500 members in 2015, rising
@@ -68,6 +72,8 @@ These are fixes to the math, not new strategies. The stock-picking rules did not
   they were in the first period and better in the second, which matters most on the Rolling Sharpe
   chart. It now uses the actual 13-week T-bill yield, set at the end of the previous month. The 3%
   is only a fallback, and the data check won't publish a build that needed it.
+- *Yearly return:* years are now counted on the calendar instead of as 252-day blocks, which moves
+  figures by less than 0.1 points and keeps the tabs consistent with each other.
 - *Sortino:* the formula was wrong. It divided by how *spread out* the losing days were, not by how
   *large* they were. A portfolio that lost exactly 1% on every down day would have shown no downside
   risk at all. It now uses the standard definition: the typical size of the shortfall below the
@@ -107,7 +113,7 @@ offline on random data. Its output is labeled as made-up and the data check refu
 ### Part 3: Manager X-Ray (new tab)
 
 - *What it does:* pick one of ten real funds (MTUM, QUAL, USMV, VLUE, RSP, Contrafund, Magellan, Growth
-  Fund of America, Dodge & Cox Stock, Sequoia) and see its return against SPY, its worst and current
+  Fund of America, Dodge & Cox Stock, Windsor II) and see its return against SPY, its worst and current
   drops, which factors it leans on, how much of its movement they explain, its alpha with a 95% range,
   and how its exposures changed over time. A short plain-English read and five analyst questions are
   written from those numbers by fixed rules.
@@ -146,6 +152,25 @@ offline on random data. Its output is labeled as made-up and the data check refu
 
 ### How this was tested
 
-Yahoo, the SEC and Ken French's site could not be reached from where these changes were written, so
-everything new was tested on made-up data. No real number has been produced by the new code yet. The
-first real refresh is the real test, and its output should be read before it goes live.
+- *Hand checks:* `python -m pytest tests`.
+- *Made-up data:* the full refresh, the data check and every tab were run on random numbers.
+- *Real prices, partly:* the old and new engines were run on the same Yahoo prices through 30 November
+  2026. The old engine reproduced the published returns to within about 0.2 points, so differences below come from the
+  corrections. A separate calculation that doesn't use the backtester matched the new returns.
+
+| | Return / yr, old | Return / yr, new | Sharpe, old | Sharpe, new | Sortino, old | Sortino, new |
+|---|---|---|---|---|---|---|
+| Equal Weight | 15.6% | 15.1% | 0.66 | 0.69 | 0.83 | 0.97 |
+| Momentum | 17.5% | 16.8% | 0.59 | 0.60 | 0.72 | 0.84 |
+| Min Volatility | 11.5% | 11.3% | 0.62 | 0.68 | 0.77 | 0.96 |
+| Minimum Variance | 9.7% | 9.4% | 0.52 | 0.57 | 0.64 | 0.79 |
+| SPY | 13.1% | 13.1% | 0.62 | 0.67 | 0.76 | 0.94 |
+
+Returns fall because the free daily rebalancing is gone. Sharpe rises because actual T-bill rates
+averaged less than 3%. Sortino rises mostly because its formula was wrong. None of these four
+strategies has a statistically significant alpha before or after.
+
+- *Not tested on real data:* Value, Quality and Multi-Factor, and the sector half of What Went Wrong.
+  They need SEC filings, which weren't available where this was written. The first real refresh is
+  their first real test, so read its output before it goes live.
+- `pipeline_cache.json` was not touched. The table above is a check, not the published result.

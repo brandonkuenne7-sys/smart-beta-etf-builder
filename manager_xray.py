@@ -38,7 +38,7 @@ FUNDS = {
     "FMAGX": ("Fidelity Magellan Fund", "active"),
     "AGTHX": ("American Funds Growth Fund of America (A shares)", "active"),
     "DODGX": ("Dodge & Cox Stock Fund", "active"),
-    "SEQUX": ("Sequoia Fund", "active"),
+    "VWNFX": ("Vanguard Windsor II Fund", "active"),
 }
 MATCHES = {"Momentum": "MTUM", "Quality": "QUAL", "Min Volatility": "USMV", "Value": "VLUE"}
 
@@ -322,7 +322,7 @@ def xray_fund(ticker: str, prices: pd.Series, spy: pd.Series, factors: pd.DataFr
 
 def build(cfg, results: dict) -> dict:
     """The "xray" section of the cache. `results` are the backtested strategies."""
-    long_cfg = dataclasses.replace(cfg, start_date=START, history_buffer_days=45)
+    long_cfg = dataclasses.replace(cfg, start_date=START, history_buffer_days=15)   # reaches the December 1999 month-end
     prices = sb.DataPipeline(long_cfg).get_market_data(list(FUNDS) + [cfg.benchmark])["prices"]
     spy = prices[cfg.benchmark].dropna()
     factors = get_factors(long_cfg)

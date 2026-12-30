@@ -1025,7 +1025,8 @@ class PerformanceAnalytics:
         """
         rets = equity_curve.pct_change().dropna()
         excess = rets - self.daily_risk_free(rets.index)
-        n_years = len(rets) / 252.0
+        # Calendar time, so yearly returns agree with those on the Manager X-Ray tab.
+        n_years = (equity_curve.index[-1] - equity_curve.index[0]).days / 365.25
 
         cagr = ((equity_curve.iloc[-1] / equity_curve.iloc[0]) ** (1 / n_years) - 1
                 if n_years > 0 else np.nan)
@@ -1463,7 +1464,8 @@ side so you can see how much that bias inflated the results.
 
 **Remaining limitation:** free price data isn't available for some former index members —
 mostly companies that were acquired or delisted, and mostly in the early years. Those can't be
-selected, so some survivorship bias remains."""
+selected, so some survivorship bias remains. Yahoo also tends to delete a company's whole history
+once it is gone, so past results can shift a little from one refresh to the next."""
         n_equal = CFG.pit_top_n
     else:
         universe_section = f"""## Why These Specific Stocks?
