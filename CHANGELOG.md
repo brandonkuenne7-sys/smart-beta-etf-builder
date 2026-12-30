@@ -45,8 +45,8 @@ These are fixes to the math, not new strategies. The stock-picking rules did not
   punish ordinary takeovers, and writing nothing down is the flattering error being fixed, so the
   last quotes are used to tell the two apart. The 30% figure is the average delisting return for
   performance-related delistings in Shumway (1997), "The Delisting Bias in CRSP Data".
-- *What it can't fix:* the rule can misjudge a case (a takeover agreed after a crash, or a slow
-  failure). And a stock with no free price history at all still can't be picked. That gap is large
+- *What it can't fix:* the rule can misjudge a case (a takeover agreed after a crash, a slow
+  failure, or a ticker symbol later reused by another company). And a stock with no free price history at all still can't be picked. That gap is large
   in the early years: Yahoo had prices for about three quarters of S&P 500 members in 2015, rising
   to about 98% in 2026. Some survivorship bias remains, and it is concentrated in the early years.
 
@@ -126,3 +126,26 @@ offline on random data. Its output is labeled as made-up and the data check refu
   a conversation, not conclusions about any fund.
 - All of it is worked out in `manager_xray.py` during the monthly refresh. The live server only
   displays it. If the data can't be built, the tab stays hidden and the rest of the site is unaffected.
+
+### Part 4: What Went Wrong (new tab)
+
+- *What it does:* breaks Momentum's recent drop down by stock and by sector, from its peak to its low.
+  Each bar is the money made or lost on a holding as a share of the portfolio at the peak, so the bars
+  plus trading costs add up exactly to the drop. The data check refuses to publish if they don't.
+- *The risk-limit test:* the same stock picks are rerun with no stock above 5%, and separately with no
+  sector above 30%. Both are round numbers set before seeing any result.
+- *It uses hindsight, and the tab says so.* The window is reviewed because it was bad. To show the
+  other side, each limit is also run over the full backtest, so its effect in good years appears next
+  to what it did in the drop.
+- *Sectors:* these are Ken French's 12 industries, based on the industry code each company files under
+  at the SEC. That is free and rule-based, but it isn't the commercial GICS classification: Visa, for
+  example, lands in "Other". Stocks the SEC no longer lists are "Unclassified" and face only the
+  single-stock limit.
+- It is worked out in `drawdown_review.py` during the monthly refresh. The tab stays hidden until its
+  data exists.
+
+### How this was tested
+
+Yahoo, the SEC and Ken French's site could not be reached from where these changes were written, so
+everything new was tested on made-up data. No real number has been produced by the new code yet. The
+first real refresh is the real test, and its output should be read before it goes live.

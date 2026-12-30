@@ -155,6 +155,15 @@ def validate(cache: dict, previous: dict | None) -> list[str]:
             if len(fund["questions"]) != 5:
                 errors.append(f"X-ray {ticker}: expected 5 questions, got {len(fund['questions'])}")
 
+    review = cache.get("drawdown_review")
+    if review is not None:
+        total = sum(s["contribution"] for s in review["stocks"]) + review["costs"]
+        if abs(total - review["drop"]) > 1e-6:
+            errors.append(f"drawdown review: contributions add up to {total:.2%}, not the {review['drop']:.2%} drop")
+        by_sector = sum(s["contribution"] for s in review["sectors"]) + review["costs"]
+        if abs(by_sector - review["drop"]) > 1e-6:
+            errors.append(f"drawdown review: sectors add up to {by_sector:.2%}, not {review['drop']:.2%}")
+
     if previous:
         prev_last = _day(previous["benchmark_curve"][-1][0])
         new_last = _day(cache["benchmark_curve"][-1][0])
@@ -187,6 +196,14 @@ def main():
     funds = cache.get("xray", {}).get("funds", {})
     print(f"  [check] Manager X-Ray: {', '.join(funds)}" if funds else
           "  [check] no Manager X-Ray data: that tab will stay hidden")
+
+    review = cache.get("drawdown_review")
+    if review:
+        unknown = sum(s["start_weight"] for s in review["sectors"] if s["sector"] == "Unclassified")
+        print(f"  [check] What Went Wrong: {review['peak']} to {review['low']}, {review['drop']:.1%}; "
+              f"{unknown:.0%} of the starting portfolio has no industry code")
+    else:
+        print("  [check] no drawdown review: that tab will stay hidden")
 
     # Not an error, but worth a human look: each of these rests on a rule of thumb.
     events = {(e["ticker"], e["date"], e["treatment"], e["return"])

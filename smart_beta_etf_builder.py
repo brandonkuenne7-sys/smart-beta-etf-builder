@@ -452,6 +452,7 @@ class EdgarFundamentals:
 
     TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
     FACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json"
+    PROFILE_URL = "https://data.sec.gov/submissions/CIK{cik:010d}.json"
     TAGS = {
         "net_income": [("us-gaap", "NetIncomeLoss"), ("us-gaap", "ProfitLoss"),
                        ("us-gaap", "NetIncomeLossAvailableToCommonStockholdersBasic")],
@@ -541,7 +542,7 @@ class EdgarFundamentals:
             out[item] = df.sort_values(["filed", "end"]).reset_index(drop=True)
         return out
 
-    def load(self, tickers: list):
+    def _cik_by_ticker(self) -> dict:
         import json
         mapping_path = os.path.join(self.cfg.edgar_cache_dir, "company_tickers.json")
         if os.path.exists(mapping_path):
@@ -549,7 +550,29 @@ class EdgarFundamentals:
         else:
             mapping = self._get_json(self.TICKERS_URL)
             json.dump(mapping, open(mapping_path, "w"))
-        cik_by_ticker = {v["ticker"].upper(): int(v["cik_str"]) for v in mapping.values()}
+        return {v["ticker"].upper(): int(v["cik_str"]) for v in mapping.values()}
+
+    def sic_codes(self, tickers: list) -> dict:
+        """{ticker: SIC industry code} from each company's SEC profile. Tickers the
+        SEC no longer lists (mostly delisted) are left out."""
+        import json
+        ciks, out = self._cik_by_ticker(), {}
+        path = os.path.join(self.cfg.edgar_cache_dir, "sic_codes.json")
+        known = json.load(open(path)) if os.path.exists(path) else {}
+        for t in tickers:
+            cik = ciks.get(t.upper())
+            if cik is None:
+                continue
+            if t not in known:
+                known[t] = (self._get_json(self.PROFILE_URL.format(cik=cik)) or {}).get("sic") or None
+            if known[t]:
+                out[t] = int(known[t])
+        json.dump(known, open(path, "w"))
+        return out
+
+    def load(self, tickers: list):
+        import json
+        cik_by_ticker = self._cik_by_ticker()
 
         todo = [t for t in tickers if t not in self._facts]
         print(f"Loading point-in-time fundamentals from SEC EDGAR for {len(todo)} tickers ...")
@@ -1182,6 +1205,7 @@ def run_pipeline(cfg: Config):
         "latest_decision_date": last_decision,
         "risk_free": risk_free,
         "backtester": bt,
+        "sic_codes": edgar.sic_codes if edgar else (lambda tickers: {}),
     }
 
 

@@ -34,6 +34,7 @@ import json
 import os
 from datetime import datetime, timezone
 
+import drawdown_review
 import manager_xray
 from smart_beta_etf_builder import (
     CFG, run_pipeline, FamaFrenchAnalytics,
@@ -94,6 +95,11 @@ def main(argv=None):
         extras["xray"] = manager_xray.build(CFG, pipeline_output["results"])
     except Exception as e:
         print(f"[warn] Manager X-Ray skipped: {e}")
+    print("Reviewing Momentum's recent drop ...")
+    try:
+        extras["drawdown_review"] = drawdown_review.build(CFG, pipeline_output)
+    except Exception as e:
+        print(f"[warn] Drawdown review skipped: {e}")
 
     results_json = {}
     for name, res in pipeline_output["results"].items():

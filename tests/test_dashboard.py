@@ -8,7 +8,7 @@ import pytest
 
 pytest.importorskip("dash_bootstrap_components")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-OPTIONAL = {"xray": "Manager X-Ray"}
+OPTIONAL = {"xray": "Manager X-Ray", "drawdown_review": "What Went Wrong"}
 
 
 def test_tabs_without_data_are_hidden(tmp_path, monkeypatch):

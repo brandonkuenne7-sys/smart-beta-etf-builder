@@ -372,6 +372,12 @@ momentum) to ten real funds and to four of the strategies next to their matching
 shows the results and stays hidden until the cache contains them. Method and limits are in the
 [changelog](CHANGELOG.md).
 
+## 23. What Went Wrong
+
+`drawdown_review.py` attributes Momentum's recent drop to stocks and sectors, then reruns the strategy with
+a 5% stock cap and with a 30% sector cap, over the drop and over the full backtest. It is an exercise in
+hindsight and is labeled that way on the page.
+
 ---
 
 *See `smart_beta_etf_builder.py` for the complete, runnable implementation (Colab-cell-structured)

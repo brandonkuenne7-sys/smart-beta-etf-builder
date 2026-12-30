@@ -97,6 +97,7 @@ if os.path.exists(CACHE_PATH):
     RISK_FREE = _pairs_to_series(_rf["monthly"]) if _rf else None
     IS_SYNTHETIC = bool(_cache.get("synthetic"))
     XRAY = _cache.get("xray") or {}     # empty until a refresh has built it
+    REVIEW = _cache.get("drawdown_review") or {}
 else:
     print("No pipeline_cache.json found — running pipeline live (needs internet access).")
     PIPELINE = run_pipeline(CFG)
@@ -112,7 +113,7 @@ else:
     COMPARISON_LABEL, COMPARISON_CURVES = "Hindsight universe", {}
     RISK_FREE = PIPELINE["risk_free"]
     IS_SYNTHETIC = False
-    XRAY = {}
+    XRAY, REVIEW = {}, {}
 
 ANALYTICS = PerformanceAnalytics(CFG, RISK_FREE)
 STRATEGY_NAMES = list(PIPELINE["results"].keys())
@@ -933,6 +934,96 @@ xray_tab = html.Div([
     ], className="section-card") if XRAY.get("comparisons") else html.Div(),
 ], className="fade-in") if XRAY.get("funds") else None
 
+# ---- What Went Wrong: Momentum's recent drop, also display only ----
+def _contribution_figure(names, values, height):
+    """Bars of contribution to the drop, in portfolio percentage points. Losses in one
+    color, gains in gray: the losses are the subject."""
+    lo, hi = min(min(values), 0), max(max(values), 0)
+    room = (hi - lo) or 1
+    fig = go.Figure(go.Bar(
+        y=names, x=values, orientation="h", cliponaxis=False,
+        marker_color=["#257DE0" if v < 0 else NEUTRAL_BAR for v in values],
+        text=[f"{v:+.1%}" for v in values], textposition="outside",
+        hovertemplate="%{y}: %{x:+.1%}<extra></extra>"))
+    fig.add_vline(x=0, line_color="#9AA1AC", line_width=1)
+    fig.update_yaxes(autorange="reversed", automargin=True, type="category")
+    fig.update_xaxes(tickformat=".0%", gridcolor="#F0F1F4", zeroline=False,
+                     range=[lo - (0.45 * room if lo < 0 else 0), hi + 0.28 * room])
+    fig.update_layout(template="plotly_white", height=height, font=PLOTLY_FONT, bargap=0.35,
+                      margin=dict(l=10, r=10, t=10, b=30), plot_bgcolor="white", paper_bgcolor="white")
+    return fig
+
+
+def _limits_figure():
+    fig = _base_figure("Growth of $1 since Momentum's peak", None, height=360)
+    styles = {"Momentum": dict(color="#F47230", width=3), "SPY": dict(color="#10151F", width=2, dash="dash")}
+    for (name, points), fallback in zip(REVIEW["curves"].items(), [None, "#257DE0", "#6A4CE2", None]):
+        x, y = zip(*points)
+        fig.add_trace(go.Scatter(x=x, y=y, name=name, mode="lines",
+                                 line=styles.get(name) or dict(color=fallback, width=2),
+                                 hovertemplate="$%{y:.2f}<extra>" + name + "</extra>"))
+    fig.update_layout(hovermode="x unified", margin=dict(l=40, r=10, t=40, b=30), legend=dict(y=-0.15))
+    return fig
+
+
+def _review_tab():
+    top, n = REVIEW["stocks"][:12], len(REVIEW["stocks"])
+    rest = sum(s["contribution"] for s in REVIEW["stocks"][12:]) + REVIEW["costs"]
+    names, values = [s["ticker"] for s in top], [s["contribution"] for s in top]
+    if n > 12:
+        names, values = names + [f"{n - 12} others + costs"], values + [rest]
+    rows = [{"Version": label, "Drop in this window": m["window"], "Worst drop, full backtest": m["worst"],
+             "Return / yr, full backtest": m["cagr"], "Sharpe": m["sharpe"]}
+            for label, m in [("Momentum as run", REVIEW["base"])] + [(v["label"], v) for v in REVIEW["limits"]]]
+    cols = list(rows[0])
+    cash = max(v["average_cash"] for v in REVIEW["limits"])
+    return html.Div([
+        html.Div([
+            html.Div("What Went Wrong: Momentum's recent drop", className="section-title"),
+            html.P(f"From its peak on {REVIEW['peak']} to its low on {REVIEW['low']}.", className="section-desc"),
+            html.Div([html.P(line) for line in REVIEW["read"]], className="xray-read"),
+            dbc.Row([
+                dbc.Col([html.Div("By stock: the largest losses", className="chart-heading"),
+                         dcc.Graph(figure=_contribution_figure(names, values, 460), config=CHART_CONFIG)], lg=6),
+                dbc.Col([html.Div("By sector", className="chart-heading"),
+                         dcc.Graph(figure=_contribution_figure(
+                             [s["sector"] for s in REVIEW["sectors"]],
+                             [s["contribution"] for s in REVIEW["sectors"]], 460), config=CHART_CONFIG)], lg=6),
+            ], className="g-3"),
+            html.P(f"Each bar is what a holding added to or took from the portfolio, as a share of its value at the "
+                   f"peak. Together with trading costs ({REVIEW['costs']:.2%}) they add up to the full {REVIEW['drop']:.1%}. "
+                   "Sectors are Ken French's 12 industries, based on the industry code each company files under "
+                   "at the SEC; they can differ from commercial sector labels.",
+                   className="section-desc", style={"marginBottom": 0}),
+        ], className="section-card"),
+        html.Div([
+            html.Div("What a simple risk limit would have changed", className="section-title"),
+            html.Div([html.B("This uses hindsight. "),
+                      "I am testing these limits because I already know Momentum fell. Finding a rule that would have "
+                      "helped after the fact is easy and proves nothing about next time. Both limits are round numbers "
+                      "chosen before seeing their results, and the full-backtest columns show their effect in "
+                      "every other year too."], className="hindsight-note"),
+            html.Div([html.P(line) for line in REVIEW["limits_read"]], className="xray-read"),
+            dcc.Graph(figure=_limits_figure(), config=CHART_CONFIG),
+            dash_table.DataTable(
+                columns=[{"name": c, "id": c} if c == "Version" else
+                         {"name": c, "id": c, "type": "numeric", "format": _FIXED_2 if c == "Sharpe" else _PCT_1}
+                         for c in cols],
+                data=rows, style_as_list_view=True, style_table={"overflowX": "auto"},
+                style_cell={"padding": "10px 14px", "fontFamily": "Inter, Arial", "fontSize": 13},
+                style_cell_conditional=[{"if": {"column_id": "Version"}, "textAlign": "left", "fontWeight": 500}]),
+            html.P("Same stock picks every month; only the sizes change. Limits are applied at each month-end, and "
+                   "weights can drift past them in between. Excess weight moves to the other picks. "
+                   + (f"What can't be placed stays in cash ({cash:.0%} of the portfolio on average for the "
+                      "sector limit). " if cash >= 0.005 else "")
+                   + "Stocks without an industry code face only the 10% single-stock limit.",
+                   className="section-desc", style={"marginTop": "14px", "marginBottom": 0}),
+        ], className="section-card"),
+    ], className="fade-in")
+
+
+review_tab = _review_tab() if REVIEW else None
+
 how_it_works_tab = html.Div([
     html.Div([
         dbc.Accordion(_build_education_accordion(), always_open=True, active_item="edu-0"),
@@ -955,6 +1046,7 @@ tabs = dbc.Tabs([
     dbc.Tab(attribution_tab, label="Factor Attribution", tab_id="tab-attribution"),
     # Tabs whose data hasn't been built yet are left out entirely.
     *([dbc.Tab(xray_tab, label="Manager X-Ray", tab_id="tab-xray")] if xray_tab else []),
+    *([dbc.Tab(review_tab, label="What Went Wrong", tab_id="tab-review")] if review_tab else []),
     dbc.Tab(how_it_works_tab, label="How It Works", tab_id="tab-education"),
     dbc.Tab(memo_tab, label="Investment Memo", tab_id="tab-memo"),
 ], id="main-tabs", active_tab="tab-performance", className="custom-tabs")
