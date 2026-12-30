@@ -96,6 +96,7 @@ if os.path.exists(CACHE_PATH):
     _rf = _cache.get("risk_free")
     RISK_FREE = _pairs_to_series(_rf["monthly"]) if _rf else None
     IS_SYNTHETIC = bool(_cache.get("synthetic"))
+    XRAY = _cache.get("xray") or {}     # empty until a refresh has built it
 else:
     print("No pipeline_cache.json found — running pipeline live (needs internet access).")
     PIPELINE = run_pipeline(CFG)
@@ -111,6 +112,7 @@ else:
     COMPARISON_LABEL, COMPARISON_CURVES = "Hindsight universe", {}
     RISK_FREE = PIPELINE["risk_free"]
     IS_SYNTHETIC = False
+    XRAY = {}
 
 ANALYTICS = PerformanceAnalytics(CFG, RISK_FREE)
 STRATEGY_NAMES = list(PIPELINE["results"].keys())
@@ -143,8 +145,8 @@ COLORS = {
 # Shorter labels for chart axes, where the full name doesn't fit a phone.
 SHORT_NAMES = {"Minimum Variance (Optimized)": "Min Variance (Opt.)"}
 
-# Pie slices: seven distinct colours in a colour-blind-safe order, then grey for
-# "Other". More holdings than colours get folded into Other, never a repeated colour.
+# Pie slices: seven distinct colors in a color-blind-safe order, then gray for
+# "Other". More holdings than colors get folded into Other, never a repeated color.
 PIE_COLORS = ["#257DE0", "#F47230", "#00B894", "#F2A600", "#EE7FAC", "#008A17", "#6A4CE2"]
 PIE_TEXT = ["#FFFFFF", "#10151F", "#10151F", "#10151F", "#10151F", "#FFFFFF", "#FFFFFF"]
 PIE_OTHER, PIE_OTHER_TEXT = "#C9CDD6", "#10151F"
@@ -276,7 +278,7 @@ def _table_columns(columns, pct_cols=(), int_cols=()):
 
 
 def _ff_significance_styles():
-    """Shade each coefficient and its t-stat when |t| >= 2; colour alpha by sign."""
+    """Shade each coefficient and its t-stat when |t| >= 2; color alpha by sign."""
     rules = []
     for coef, tcol in _FF_PAIRS:
         query = f"{{{tcol}}} >= {SIGNIFICANCE_T} || {{{tcol}}} <= -{SIGNIFICANCE_T}"
@@ -512,7 +514,7 @@ def _build_correlation_figure():
 
 def _build_alpha_figure():
     df = FF_DF.set_index("Strategy")[["Annualized Alpha", "Alpha t-stat"]].sort_values("Annualized Alpha")
-    # Colour is a claim: only significant alphas get one.
+    # Color is a claim: only significant alphas get one.
     colors = [NEUTRAL_BAR if abs(t) < SIGNIFICANCE_T else "#16A34A" if a > 0 else "#DC2626"
               for a, t in df.values]
     fig = go.Figure(go.Bar(
@@ -787,12 +789,149 @@ attribution_tab = html.Div([
 
     (html.Div([
         html.Div("Annualized Alpha by Strategy", className="section-title"),
-        html.P("Return not explained by the five factors. Grey bars are not statistically "
+        html.P("Return not explained by the five factors. Gray bars are not statistically "
                "significant (|t| below 2): the estimate is too noisy to tell apart from zero.",
                className="section-desc"),
         dcc.Graph(figure=_build_alpha_figure(), config=CHART_CONFIG),
     ], className="section-card") if not FF_DF.empty else html.Div()),
 ], className="fade-in")
+
+# ---- Manager X-Ray: display only; every number and sentence is in the cache ----
+_XRAY_KINDS = {"index": "Index ETF", "active": "Active fund"}
+
+
+def _stat_tile(label, value, sub=""):
+    return html.Div([html.Div(label, className="stat-label"), html.Div(value, className="stat-value"),
+                     html.Div(sub, className="stat-sub")], className="stat-tile")
+
+
+def _exposure_figure(series, height=330):
+    """Factor exposures as dots with their 95% ranges. `series`: [(name, betas, color), ...]"""
+    names = XRAY["factor_names"]
+    fig = go.Figure()
+    step = 0.26
+    for i, (label, betas, color) in enumerate(series):
+        offset = (i - (len(series) - 1) / 2) * step
+        rows = list(enumerate(names))
+        value = [betas[f]["value"] for f in names]
+        clear = [betas[f]["low"] > 0 or betas[f]["high"] < 0 for f in names]
+        fig.add_trace(go.Scatter(
+            x=value, y=[r + offset for r, _ in rows], mode="markers", name=label,
+            marker=dict(size=10, color=[color if c else "white" for c in clear], line=dict(color=color, width=2)),
+            error_x=dict(type="data", symmetric=False, thickness=2, width=0, color=color,
+                         array=[betas[f]["high"] - betas[f]["value"] for f in names],
+                         arrayminus=[betas[f]["value"] - betas[f]["low"] for f in names]),
+            customdata=[[names[f], betas[f]["low"], betas[f]["high"]] for f in names],
+            hovertemplate="%{customdata[0]}: %{x:.2f} (95% range %{customdata[1]:.2f} to "
+                          "%{customdata[2]:.2f})<extra>" + label + "</extra>"))
+    fig.add_vline(x=0, line_color="#9AA1AC", line_width=1, layer="below")
+    fig.update_yaxes(tickvals=list(range(len(names))), ticktext=list(names.values()), autorange="reversed",
+                     showgrid=False, zeroline=False, automargin=True)
+    fig.update_xaxes(gridcolor="#F0F1F4", zeroline=False)
+    fig.update_layout(template="plotly_white", height=height, font=PLOTLY_FONT, showlegend=len(series) > 1,
+                      margin=dict(l=10, r=10, t=10, b=30), plot_bgcolor="white", paper_bgcolor="white",
+                      legend=dict(orientation="h", y=-0.12, x=0))
+    return fig
+
+
+def _xray_growth_figure(ticker, fund):
+    fig = _base_figure("Growth of $1, dividends included", None, height=340)
+    x, mine, spy = zip(*fund["growth"])
+    for name, y, line in [(ticker, mine, dict(color="#257DE0", width=2)),
+                          ("SPY", spy, dict(color="#10151F", width=2, dash="dash"))]:
+        fig.add_trace(go.Scatter(x=x, y=y, name=name, mode="lines", line=line,
+                                 hovertemplate="$%{y:.2f}<extra>" + name + "</extra>"))
+    fig.update_layout(hovermode="x unified", margin=dict(l=40, r=10, t=40, b=30), legend=dict(y=-0.15))
+    return fig
+
+
+def _xray_rolling_figure(fund):
+    fig = _base_figure(f"Exposures over rolling {XRAY['rolling_months']}-month windows", None, height=360)
+    x = [row[0] for row in fund["rolling"]]
+    # Market in the benchmark's ink, the five styles in the palette's fixed order.
+    colors = ["#10151F", "#257DE0", "#F47230", "#00B894", "#F2A600", "#EE7FAC"]
+    for i, (name, color) in enumerate(zip(XRAY["factor_names"].values(), colors), start=1):
+        fig.add_trace(go.Scatter(x=x, y=[row[i] for row in fund["rolling"]], name=name, mode="lines",
+                                 line=dict(color=color, width=2),
+                                 hovertemplate="%{y:.2f}<extra>" + name + "</extra>"))
+    fig.add_hline(y=0, line_color="#9AA1AC", line_width=1, layer="below")
+    fig.update_layout(hovermode="x unified", margin=dict(l=40, r=10, t=40, b=30), legend=dict(y=-0.15))
+    return fig
+
+
+def _xray_fund_view(ticker):
+    fund = XRAY["funds"][ticker]
+    reg, dd, spy_dd = fund["regression"], fund["drawdown"], fund["spy_drawdown"]
+    a = reg["alpha"]
+    proven = a["low"] > 0
+    return [
+        html.Div([html.P(line) for line in fund["read"]], className="xray-read"),
+        html.Div([
+            _stat_tile("Return / yr", f"{fund['return']:.1%}", f"SPY {fund['spy_return']:.1%}"),
+            _stat_tile("Worst drop", f"{dd['worst']:.1%}", f"SPY {spy_dd['worst']:.1%}"),
+            _stat_tile("From peak now", f"{dd['now']:.1%}", f"SPY {spy_dd['now']:.1%}"),
+            _stat_tile("Explained by factors", f"{reg['r_squared']:.0%}", "R-squared, six factors"),
+            _stat_tile("Alpha / yr", html.Span(f"{a['value']:+.1%}", className="kpi-positive" if proven else ""),
+                       f"95% range {a['low']:+.1%} to {a['high']:+.1%}"),
+        ], className="stat-tiles"),
+        dbc.Row([
+            dbc.Col(dcc.Graph(figure=_xray_growth_figure(ticker, fund), config=CHART_CONFIG), lg=6),
+            dbc.Col([
+                html.Div("Factor exposures, full period", className="chart-heading"),
+                dcc.Graph(figure=_exposure_figure([(ticker, reg["betas"], "#257DE0")]), config=CHART_CONFIG),
+            ], lg=6),
+        ], className="g-3"),
+        html.P("Lines are 95% ranges. A hollow dot means the range includes zero, so the exposure can't be told "
+               f"apart from none. Based on {reg['months']} months, {reg['start']} to {reg['end']}: the factor "
+               "data is published a month or two after the fund returns.", className="section-desc"),
+        dcc.Graph(figure=_xray_rolling_figure(fund), config=CHART_CONFIG),
+        html.Div("Five questions for the manager", className="chart-heading"),
+        html.Ol([html.Li(q) for q in fund["questions"]], className="question-list"),
+    ]
+
+
+def _xray_comparison_view(i):
+    c = XRAY["comparisons"][i]
+    mine = f"My {c['strategy']}"
+    return [
+        html.Div(html.P(c["read"]), className="xray-read"),
+        html.Div([
+            _stat_tile("Return / yr", f"{c['return']:.1%}", f"{c['etf']} {c['etf_return']:.1%}, SPY {c['spy_return']:.1%}"),
+            _stat_tile("Worst drop", f"{c['worst']:.1%}", f"{c['etf']} {c['etf_worst']:.1%}"),
+            _stat_tile("Correlation vs. SPY", f"{c['active_correlation']:.2f}", "of returns above or below SPY"),
+            _stat_tile("Typical yearly gap", f"{c['tracking_gap']:.1%}", f"between mine and {c['etf']}"),
+        ], className="stat-tiles"),
+        html.Div("Factor exposures side by side", className="chart-heading"),
+        dcc.Graph(figure=_exposure_figure([(mine, c["regression"]["betas"], "#F47230"),
+                                           (c["etf"], c["etf_regression"]["betas"], "#257DE0")], height=400),
+                  config=CHART_CONFIG),
+    ]
+
+
+xray_tab = html.Div([
+    html.Div([
+        html.Div("Manager X-Ray", className="section-title"),
+        html.P("Pick a real fund to see what its public return record does and doesn't show. Returns are after "
+               "fund expenses, before sales loads and tax.", className="section-desc"),
+        dcc.Dropdown(id="xray-fund", clearable=False, value=next(iter(XRAY["funds"])),
+                     options=[{"label": f"{t} · {f['name']} · {_XRAY_KINDS[f['kind']]}", "value": t}
+                              for t, f in XRAY["funds"].items()], className="xray-picker"),
+        html.Div(id="xray-body"),
+        html.P("These funds were chosen because they are well known and still exist. Funds that did badly and "
+               "closed are missing, so the group as a whole looks better than the average fund did.",
+               className="section-desc", style={"marginTop": "14px", "marginBottom": 0}),
+    ], className="section-card"),
+    html.Div([
+        html.Div("My strategies against the matching ETF", className="section-title"),
+        html.P("Same months, same six factors. The comparison isn't like for like: ETF returns are after fees, "
+               "while mine only pay an assumed trading cost, and mine choose from the "
+               f"{CFG.pit_top_n} most-traded S&P 500 stocks, a much narrower list.", className="section-desc"),
+        dbc.RadioItems(id="xray-pair", value=0, inline=True, className="chart-toggle mb-3",
+                       options=[{"label": f"{c['strategy']} / {c['etf']}", "value": i}
+                                for i, c in enumerate(XRAY["comparisons"])]),
+        html.Div(id="xray-comparison"),
+    ], className="section-card") if XRAY.get("comparisons") else html.Div(),
+], className="fade-in") if XRAY.get("funds") else None
 
 how_it_works_tab = html.Div([
     html.Div([
@@ -814,6 +953,8 @@ tabs = dbc.Tabs([
     dbc.Tab(strategy_explorer_tab, label="Strategy Explorer", tab_id="tab-explorer"),
     dbc.Tab(allocation_tab, label="Allocation & Correlation", tab_id="tab-allocation"),
     dbc.Tab(attribution_tab, label="Factor Attribution", tab_id="tab-attribution"),
+    # Tabs whose data hasn't been built yet are left out entirely.
+    *([dbc.Tab(xray_tab, label="Manager X-Ray", tab_id="tab-xray")] if xray_tab else []),
     dbc.Tab(how_it_works_tab, label="How It Works", tab_id="tab-education"),
     dbc.Tab(memo_tab, label="Investment Memo", tab_id="tab-memo"),
 ], id="main-tabs", active_tab="tab-performance", className="custom-tabs")
@@ -1009,7 +1150,7 @@ def update_strategy_explorer(strategy, compare):
                 html.Div(f"{fmt.format(v1)} vs {fmt.format(v2)}", className="kpi-value",
                           style={"fontSize": "16px"}),
                 html.Div([html.I(className=f"bi {arrow}"), f" {fmt.format(abs(delta))} difference"],
-                          className="kpi-sub"),   # no colour: a gap isn't evidence of skill
+                          className="kpi-sub"),   # no color: a gap isn't evidence of skill
             ], className="app-card", style={"flex": "1 1 150px"})
 
         kpis = html.Div([
@@ -1032,6 +1173,12 @@ def update_strategy_explorer(strategy, compare):
                        xaxis_tickformat=".0%", transition=PLOTLY_TRANSITION,
                        plot_bgcolor="white", paper_bgcolor="white")
     return description, kpis, fig
+
+
+if xray_tab:
+    app.callback(Output("xray-body", "children"), Input("xray-fund", "value"))(_xray_fund_view)
+    if XRAY.get("comparisons"):
+        app.callback(Output("xray-comparison", "children"), Input("xray-pair", "value"))(_xray_comparison_view)
 
 
 # -----------------------------------------------------------------------------

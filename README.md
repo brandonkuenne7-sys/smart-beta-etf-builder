@@ -365,6 +365,13 @@ python tests/made_up_data.py demo_cache.json # the full refresh, offline, on mad
 PIPELINE_CACHE_PATH=demo_cache.json python dash_app.py
 ```
 
+## 22. Manager X-Ray
+
+`manager_xray.py` runs during the monthly refresh and applies the six-factor model (Fama-French five plus
+momentum) to ten real funds and to four of the strategies next to their matching ETF. The dashboard tab
+shows the results and stays hidden until the cache contains them. Method and limits are in the
+[changelog](CHANGELOG.md).
+
 ---
 
 *See `smart_beta_etf_builder.py` for the complete, runnable implementation (Colab-cell-structured)

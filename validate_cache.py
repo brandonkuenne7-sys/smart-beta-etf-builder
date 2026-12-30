@@ -140,6 +140,21 @@ def validate(cache: dict, previous: dict | None) -> list[str]:
             if len(pairs) < MIN_TRADING_DAYS or not all(math.isfinite(v) and v > 0 for _, v in pairs):
                 errors.append(f"hindsight comparison: {name} curve is short or invalid")
 
+    xray = cache.get("xray")
+    if xray is not None:
+        for ticker, fund in xray.get("funds", {}).items():
+            reg = fund["regression"]
+            a, market = reg["alpha"], reg["betas"]["Mkt-RF"]["value"]
+            if not (0.3 <= reg["r_squared"] <= 1.0 and 0.3 <= market <= 1.7):
+                errors.append(f"X-ray {ticker}: R-squared {reg['r_squared']:.2f} / market exposure "
+                              f"{market:.2f} not plausible for a US stock fund")
+            if not a["low"] <= a["value"] <= a["high"]:
+                errors.append(f"X-ray {ticker}: alpha is outside its own range")
+            if not (abs(a["value"]) < 0.15 and -0.9 < fund["drawdown"]["worst"] < 0):
+                errors.append(f"X-ray {ticker}: alpha or worst drop not plausible")
+            if len(fund["questions"]) != 5:
+                errors.append(f"X-ray {ticker}: expected 5 questions, got {len(fund['questions'])}")
+
     if previous:
         prev_last = _day(previous["benchmark_curve"][-1][0])
         new_last = _day(cache["benchmark_curve"][-1][0])
@@ -168,6 +183,10 @@ def main():
         for e in errors:
             print(f"  - {e}")
         sys.exit(1)
+
+    funds = cache.get("xray", {}).get("funds", {})
+    print(f"  [check] Manager X-Ray: {', '.join(funds)}" if funds else
+          "  [check] no Manager X-Ray data: that tab will stay hidden")
 
     # Not an error, but worth a human look: each of these rests on a rule of thumb.
     events = {(e["ticker"], e["date"], e["treatment"], e["return"])

@@ -7,7 +7,7 @@ live site before this change, built 3 December 2026.
 
 ### Part 1: Backtest corrections
 
-These are fixes to the maths, not new strategies. The stock-picking rules did not change.
+These are fixes to the math, not new strategies. The stock-picking rules did not change.
 
 **1. The portfolio was being rebalanced every day for free**
 
@@ -79,7 +79,7 @@ These are fixes to the maths, not new strategies. The stock-picking rules did no
 
 `tests/test_backtest.py` checks each of these on two or three made-up stocks, with the arithmetic
 written out so it can be followed with a calculator. `tests/made_up_data.py` runs the whole refresh
-offline on random data. Its output is labelled as made-up and the data check refuses to publish it.
+offline on random data. Its output is labeled as made-up and the data check refuses to publish it.
 
 ### Part 2: Honest headlines
 
@@ -93,13 +93,36 @@ offline on random data. Its output is labelled as made-up and the data check ref
   - Every card shows yearly return, worst drop and the current drop from peak together, for the
     leading strategies and for SPY.
   - Green appears on a return only if that strategy's alpha is statistically significant (t-statistic
-    of 2 or more). Bars on the alpha chart are grey unless significant. Strategy Explorer no longer
-    colours differences green and red.
+    of 2 or more). Bars on the alpha chart are gray unless significant. Strategy Explorer no longer
+    colors differences green and red.
   - The attribution tab says that testing seven strategies at once gives about a 30% chance of at
     least one false positive (1 - 0.95^7, treating the tests as independent).
   - The universe note now gives data coverage at the start (74%) as well as now (99%), instead of
     calling the remaining survivorship bias "a little".
 - *Display fixes:* filter checkboxes no longer sit on top of each other. The pie uses seven distinct
-  colours plus grey for "Other" and never repeats one; the treemap still shows every holding. The
+  colors plus gray for "Other" and never repeats one; the treemap still shows every holding. The
   hindsight chart is now horizontal so its labels can be read on a phone. The correlation chart was
   described as monthly but uses daily returns, so the label was corrected.
+
+### Part 3: Manager X-Ray (new tab)
+
+- *What it does:* pick one of ten real funds (MTUM, QUAL, USMV, VLUE, RSP, Contrafund, Magellan, Growth
+  Fund of America, Dodge & Cox Stock, Sequoia) and see its return against SPY, its worst and current
+  drops, which factors it leans on, how much of its movement they explain, its alpha with a 95% range,
+  and how its exposures changed over time. A short plain-English read and five analyst questions are
+  written from those numbers by fixed rules.
+- *It also compares* my Momentum, Quality, Min Volatility and Value strategies with MTUM, QUAL, USMV
+  and VLUE over the same months.
+- *Choices worth knowing:*
+  - Six factors are used here (the Fama-French five plus momentum), because judging a momentum fund
+    without a momentum factor would call its style "alpha". The Factor Attribution tab still uses five,
+    so alphas on the two tabs are not directly comparable.
+  - The 95% ranges use Newey-West standard errors, which allow for neighboring months being related.
+  - An exposure is only called a tilt if its range leaves out zero.
+  - History starts in 2000 or at the fund's launch. Factor data runs a month or two behind.
+- *Limits:* the ten funds were chosen because they are well known and still exist, so as a group they
+  look better than the average fund. Fund returns are after fees; factor returns have none. Funds that
+  hold foreign stocks will show some movement US factors can't explain. The questions are prompts for
+  a conversation, not conclusions about any fund.
+- All of it is worked out in `manager_xray.py` during the monthly refresh. The live server only
+  displays it. If the data can't be built, the tab stays hidden and the rest of the site is unaffected.

@@ -104,7 +104,7 @@ def test_prices_a_few_days_late_are_not_a_delisting():
 
 
 def test_stock_without_a_quote_today_cannot_be_selected():
-    # Yesterday's price is carried forward for the factor maths, but A didn't trade
+    # Yesterday's price is carried forward for the factor math, but A didn't trade
     # on the decision date, so only B is eligible.
     px = panel(["2020-01-30", "2020-01-31"], A=[100, NAN], B=[50, 50])
     c = Config(universe_mode="fixed", min_history_coverage=0.0)

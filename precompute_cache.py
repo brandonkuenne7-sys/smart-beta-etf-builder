@@ -34,6 +34,7 @@ import json
 import os
 from datetime import datetime, timezone
 
+import manager_xray
 from smart_beta_etf_builder import (
     CFG, run_pipeline, FamaFrenchAnalytics,
 )
@@ -84,6 +85,15 @@ def main(argv=None):
     except Exception as e:
         print(f"[warn] Fama-French regression skipped: {e}")
         ff_records = []
+
+    # Optional sections. If one can't be built it is left out, the dashboard hides
+    # its tab, and the rest of the refresh carries on.
+    extras = {}
+    print("Building the Manager X-Ray (fund prices and six factors) ...")
+    try:
+        extras["xray"] = manager_xray.build(CFG, pipeline_output["results"])
+    except Exception as e:
+        print(f"[warn] Manager X-Ray skipped: {e}")
 
     results_json = {}
     for name, res in pipeline_output["results"].items():
@@ -138,6 +148,7 @@ def main(argv=None):
         },
     }
 
+    cache.update(extras)
     if args.synthetic:
         cache["synthetic"] = True
 
